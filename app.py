@@ -9,25 +9,28 @@ import os
 import re
 import shutil
 import sqlite3
-import stat
 import unicodedata
 import tempfile
 import uuid
 import zipfile
 from contextlib import contextmanager
 from datetime import datetime
-from pathlib import PurePosixPath
 from pathlib import Path
+from statistics import stdev
 from typing import Optional
 
 import pandas as pd
 import streamlit as st
 from PIL import Image
+from requests.exceptions import JSONDecodeError
 
-from trial_features import BASE_MODEL, model_candidates, run_detection, paint_boxes
-from trial_store import StorageError, create_store, save_photo, photo_key, image_bytes
+from trial_features import BASE_MODEL, DetectionError, RoboflowAPIError, RoboflowBatchError, key_for, model_candidates, run_detection, paint_boxes
+from trial_store import StorageError, SupabaseStore, create_store, save_photo, photo_key, image_bytes
 from trial_ui import render_garden, render_review
-from smart_ui09 import cost_panel
+from smart09 import ASSESSMENT_COLORS, classify_pressure, comparable_densities, henderson_tilton_reduction
+from smart_ui09 import assessment_badge, cost_panel, formulation_editor, formulation_rankings
+from research09 import (backup_zip_bytes as research_backup, restore_backup_zip as research_restore,
+                        open_research, publish_research, read_head)
 from sync09 import garden_archive, paid_analysis_enabled, save_research_checkpoint, fetch_research_checkpoint
 from sync_ui09 import render_shared_page, research_reuse_picker
 
@@ -50,10 +53,11 @@ DATA_DIR = Path(trial_setting("AGRIAI_DATA_DIR") or APP_DIR).expanduser().resolv
 DB_PATH = DATA_DIR / "agriai_demo.sqlite3"
 UPLOAD_DIR = DATA_DIR / "uploads"
 WEIGHTS_DIR = DATA_DIR / "weights"
-ROBOFLOW_MODEL_ID = BASE_MODEL  # Jrichi99 trên Roboflow Universe
+ROBOFLOW_MODEL_ID = BASE_MODEL
 ROBOFLOW_API_URL = "https://serverless.roboflow.com"
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-WEIGHTS_DIR.mkdir(exist_ok=True)
+if (trial_setting("AGRIAI_BACKEND") or "local").lower() != "supabase":
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    WEIGHTS_DIR.mkdir(exist_ok=True)
 
 st.set_page_config(
     page_title="AgriAI 09 Sync | Theo dõi vườn & nghiên cứu",
@@ -101,17 +105,38 @@ st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 @contextmanager
 def db_connect():
     """Mở kết nối SQLite và luôn đóng sau mỗi thao tác."""
+    if research_error or ((trial_setting("AGRIAI_BACKEND") or "local").lower() == "supabase" and research_head is None):
+        raise StorageError("Hồ sơ nghiên cứu chưa khả dụng.")
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     try:
+        schema = conn.execute("PRAGMA schema_version").fetchone()[0]
         yield conn
+        changed = conn.total_changes or conn.execute("PRAGMA schema_version").fetchone()[0] != schema
         conn.commit()
+        if changed and research_head is not None:
+            commit_research()
     except Exception:
         conn.rollback()
         raise
     finally:
         conn.close()
+
+
+def commit_research():
+    global research_head
+    try:
+        payload = research_backup(DATA_DIR, shared_store=trial_store)
+        if len(payload) >= 80 * 1024 * 1024:
+            st.warning("Gói nghiên cứu đang gần giới hạn nén 100 MiB.")
+        research_head = publish_research(trial_store, payload, research_head, verified_chunks=research_chunks)
+    except (StorageError, OSError, ValueError, sqlite3.Error, zipfile.BadZipFile) as exc:
+        if isinstance(exc, (StorageError, ValueError)):
+            st.error(str(exc))
+        st.error("Chưa xác nhận lưu được nghiên cứu trên Supabase. Tải lại để kiểm tra phiên bản trước khi thử lại.")
+        st.stop()
+    st.session_state["research_revision"] = research_head["revision"]
 
 
 def init_db() -> None:
@@ -305,6 +330,12 @@ def init_db() -> None:
             if column_name not in existing_group_columns:
                 conn.execute(f"ALTER TABLE experiment_groups ADD COLUMN {column_name} TEXT")
 
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS experiment_formulation_costs (
+                group_id TEXT PRIMARY KEY REFERENCES experiment_groups(group_id) ON DELETE CASCADE,
+                payload TEXT NOT NULL
+            )
+        """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_obs_time_formula ON observations(time_hours, formula)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_photo_formula ON photo_analyses(formula, time_hours)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_exp_group ON experiment_groups(experiment_id, group_code)")
@@ -601,12 +632,18 @@ def delete_experiment(experiment_id: str) -> None:
 
 
 def delete_all_experiments() -> int:
-    """Delete all current experiment records and only files no longer referenced."""
+    """Delete current experiments in one transaction."""
     with db_connect() as conn:
-        ids = [str(row[0]) for row in conn.execute("SELECT experiment_id FROM experiments").fetchall()]
-    for experiment_id in ids:
-        delete_experiment(experiment_id)
-    return len(ids)
+        paths = conn.execute("SELECT image_path, annotated_image_path FROM experiment_photos").fetchall()
+        count = conn.execute("SELECT COUNT(*) FROM experiments").fetchone()[0]
+        conn.execute("DELETE FROM experiment_photos")
+        conn.execute("DELETE FROM experiment_groups")
+        conn.execute("DELETE FROM experiment_timepoints")
+        conn.execute("DELETE FROM experiments")
+    for row in paths:
+        _delete_file_if_unreferenced(row["image_path"])
+        _delete_file_if_unreferenced(row["annotated_image_path"])
+    return count
 
 
 def delete_observation(record_id: str) -> None:
@@ -719,31 +756,29 @@ def group_timepoint_summary(photos: pd.DataFrame, group_id: str, timepoint_id: s
     }
 
 
-def classify_aphid_pressure(mean_count: Optional[float], yellow_threshold: Optional[float], red_threshold: Optional[float]) -> str:
-    if mean_count is None or pd.isna(mean_count):
-        return "Chưa đủ dữ liệu"
-    if yellow_threshold is None or red_threshold is None or pd.isna(yellow_threshold) or pd.isna(red_threshold):
-        return "Chưa thiết lập ngưỡng"
-    if float(yellow_threshold) <= 0 or float(red_threshold) <= float(yellow_threshold):
-        return "Ngưỡng chưa hợp lệ"
-    if mean_count < float(yellow_threshold):
-        return "Xanh – dưới ngưỡng cảnh báo"
-    if mean_count < float(red_threshold):
-        return "Vàng – cần theo dõi sát"
-    return "Đỏ – đạt/vượt ngưỡng hành động"
+def read_formulation_costs(experiment_id):
+    with db_connect() as conn:
+        rows = conn.execute("""
+            SELECT c.group_id, c.payload
+            FROM experiment_formulation_costs c JOIN experiment_groups g USING(group_id)
+            WHERE g.experiment_id = ?
+        """, (experiment_id,)).fetchall()
+    return {row["group_id"]: json.loads(row["payload"]) for row in rows}
 
 
-def henderson_tilton_reduction(t_t0: Optional[float], t_now: Optional[float],
-                               c_t0: Optional[float], c_now: Optional[float]) -> Optional[float]:
-    """Relative reduction in aphid presence vs untreated control, not mortality."""
-    values = [t_t0, t_now, c_t0, c_now]
-    if any(v is None or pd.isna(v) for v in values):
-        return None
-    t0, tn, c0, cn = [float(v) for v in values]
-    # Do not inject pseudo-counts: zero baselines/control means make this ratio undefined.
-    if t0 <= 0 or c0 <= 0 or cn <= 0:
-        return None
-    return (1.0 - (tn / t0) * (c0 / cn)) * 100.0
+def save_formulation_cost(group_id, payload):
+    with db_connect() as conn:
+        conn.execute("""
+            INSERT INTO experiment_formulation_costs(group_id, payload) VALUES (?, ?)
+            ON CONFLICT(group_id) DO UPDATE SET payload=excluded.payload
+        """, (group_id, json.dumps(payload, ensure_ascii=False, allow_nan=False)))
+
+
+def replicate_densities(photos, group_id, timepoint_id):
+    samples = sample_count_table(photos, group_id, timepoint_id)
+    if samples.empty:
+        return {}
+    return samples.groupby("replicate_no")["count_used"].mean().to_dict()
 
 
 def save_experiment_photo_file(uploaded_file, experiment_code: str, group_code: str,
@@ -899,6 +934,8 @@ def load_roboflow_client(api_key: str, confidence_threshold: float):
     configuration = InferenceConfiguration(
         api_key_transport="header",
         confidence_threshold=float(confidence_threshold),
+        format="json",
+        disable_active_learning=True,
         max_batch_size=3,
         max_concurrent_requests=3,
     )
@@ -907,8 +944,11 @@ def load_roboflow_client(api_key: str, confidence_threshold: float):
 
 def run_shared_research_model(payload, confidence_threshold):
     if not globals().get("trial_store"):
-        raise StorageError("Chưa kết nối kho ảnh chung.")
-    meta=save_photo(trial_store,payload)
+        raise DetectionError("A · Chưa kết nối kho ảnh chung.")
+    try:
+        meta = save_photo(trial_store, payload)
+    except (StorageError, ValueError, OSError, sqlite3.Error) as exc:
+        raise DetectionError(f"A · Chưa chuẩn bị được ảnh trong kho chung ({type(exc).__name__}).") from None
     threshold=int(round(float(confidence_threshold)*100))
     classes=trial_setting("ROBOFLOW_APHID_CLASSES") or "aphid,rệp,rep"
     run=run_detection(trial_store,meta["id"],ROBOFLOW_MODEL_ID,threshold,trial_infer if get_roboflow_api_key() else None,classes)
@@ -929,122 +969,18 @@ def save_pil_image(image: Image.Image, prefix: str) -> str:
 
 
 
-def backup_zip_bytes() -> bytes:
-    """Tạo ZIP đầy đủ: snapshot SQLite, ảnh đã tải và trọng số AI hiện có."""
-    output = io.BytesIO()
-    with tempfile.TemporaryDirectory() as temp_dir:
-        snapshot = Path(temp_dir) / "agriai_demo.sqlite3"
-        if DB_PATH.exists():
-            src = sqlite3.connect(DB_PATH)
-            dst = sqlite3.connect(snapshot)
-            try:
-                src.backup(dst)
-            finally:
-                dst.close()
-                src.close()
-        manifest = {
-            "format": "AgriAI-backup",
-            "backup_version": 2,
-            "created_at": datetime.now().isoformat(timespec="seconds"),
-            "includes": ["agriai_demo.sqlite3", "uploads/", "weights/"],
-        }
-        with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            if snapshot.exists():
-                zf.write(snapshot, "agriai_demo.sqlite3")
-            zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
-            for folder in [UPLOAD_DIR, WEIGHTS_DIR]:
-                if folder.exists():
-                    for file_path in folder.rglob("*"):
-                        if file_path.is_file() and not file_path.is_symlink():
-                            zf.write(file_path, file_path.relative_to(DATA_DIR).as_posix())
-    return output.getvalue()
+def backup_zip_bytes():
+    if research_head is not None:
+        with db_connect() as conn:
+            paths = conn.execute("SELECT DISTINCT image_path FROM experiment_photos").fetchall()
+        for (path,) in paths:
+            if path and path.startswith("uploads/shared/") and resolve_saved_path(path) is None:
+                raise StorageError("Chưa tải đủ ảnh gốc từ kho chung để tạo ZIP nghiên cứu.")
+    return research_backup(DATA_DIR)
 
 
-def restore_backup_zip(zip_payload: bytes) -> dict:
-    """Khôi phục trọn gói ZIP. Chỉ chấp nhận DB, uploads và weights; chặn ZIP path traversal."""
-    max_uncompressed = 250 * 1024 * 1024
-    max_entries = 5000
-    staging = DATA_DIR / f".agriai_restore_{uuid.uuid4().hex}"
-    rollback = staging / "rollback"
-    extracted = staging / "new"
-    staging.mkdir(parents=True, exist_ok=False)
-    extracted.mkdir()
-    rollback.mkdir()
-    try:
-        with zipfile.ZipFile(io.BytesIO(zip_payload), "r") as zf:
-            infos = [info for info in zf.infolist() if not info.is_dir()]
-            if not infos or len(infos) > max_entries:
-                raise ValueError("Gói ZIP rỗng hoặc chứa quá nhiều tệp.")
-            if sum(info.file_size for info in infos) > max_uncompressed:
-                raise ValueError("Gói sao lưu vượt giới hạn giải nén 250 MB.")
-            for info in infos:
-                raw_name = info.filename.replace("\\", "/")
-                relative = PurePosixPath(raw_name)
-                if relative.is_absolute() or ".." in relative.parts or ":" in raw_name:
-                    raise ValueError("Gói ZIP có đường dẫn không an toàn.")
-                if raw_name != "agriai_demo.sqlite3" and raw_name != "manifest.json" and not raw_name.startswith(("uploads/", "weights/")):
-                    raise ValueError(f"Gói ZIP có tệp ngoài phạm vi cho phép: {raw_name}")
-                mode = (info.external_attr >> 16) & 0xFFFF
-                if stat.S_ISLNK(mode):
-                    raise ValueError("Không chấp nhận liên kết tượng trưng trong gói ZIP.")
-                target = (extracted / Path(*relative.parts)).resolve()
-                target.relative_to(extracted.resolve())
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with zf.open(info, "r") as source, target.open("wb") as destination:
-                    shutil.copyfileobj(source, destination)
-
-        staged_db = extracted / "agriai_demo.sqlite3"
-        if not staged_db.exists():
-            raise ValueError("Không tìm thấy agriai_demo.sqlite3 trong gói sao lưu.")
-        check = sqlite3.connect(staged_db)
-        try:
-            integrity = check.execute("PRAGMA quick_check").fetchone()[0]
-            tables = {row[0] for row in check.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        finally:
-            check.close()
-        if integrity != "ok" or "observations" not in tables:
-            raise ValueError("Cơ sở dữ liệu trong ZIP không hợp lệ hoặc không phải bản sao lưu AgriAI.")
-
-        # Sao chép trạng thái hiện tại để có thể quay lui nếu thao tác chép thất bại.
-        if DB_PATH.exists():
-            shutil.copy2(DB_PATH, rollback / "agriai_demo.sqlite3")
-        for folder_name in ("uploads", "weights"):
-            live_folder = DATA_DIR / folder_name
-            if live_folder.exists():
-                shutil.copytree(live_folder, rollback / folder_name)
-
-        try:
-            temp_db = DATA_DIR / f".agriai_db_restore_{uuid.uuid4().hex}.sqlite3"
-            shutil.copy2(staged_db, temp_db)
-            os.replace(temp_db, DB_PATH)
-            for folder_name in ("uploads", "weights"):
-                live_folder = DATA_DIR / folder_name
-                staged_folder = extracted / folder_name
-                if live_folder.exists():
-                    shutil.rmtree(live_folder)
-                if staged_folder.exists():
-                    shutil.copytree(staged_folder, live_folder)
-                else:
-                    live_folder.mkdir(parents=True, exist_ok=True)
-        except Exception:
-            # Khôi phục dữ liệu cũ nếu không thể thay toàn bộ gói.
-            old_db = rollback / "agriai_demo.sqlite3"
-            if old_db.exists():
-                shutil.copy2(old_db, DB_PATH)
-            for folder_name in ("uploads", "weights"):
-                live_folder = DATA_DIR / folder_name
-                old_folder = rollback / folder_name
-                if live_folder.exists():
-                    shutil.rmtree(live_folder)
-                if old_folder.exists():
-                    shutil.copytree(old_folder, live_folder)
-                else:
-                    live_folder.mkdir(parents=True, exist_ok=True)
-            raise
-
-        return {"database_tables": len(tables), "restored_files": sum(1 for _ in extracted.rglob("*") if _.is_file())}
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
+def restore_backup_zip(payload):
+    return research_restore(DATA_DIR, payload)
 
 
 def file_status(path: Path) -> str:
@@ -1076,8 +1012,65 @@ def check_trial_access():
 def trial_infer(image, model, threshold):
     api_key = get_roboflow_api_key()
     if not api_key:
-        raise RuntimeError("Chưa cấu hình Roboflow.")
-    return load_roboflow_client(api_key, threshold).infer(image, model_id=model)
+        raise RoboflowAPIError("Lỗi gọi API Roboflow. Chưa cấu hình ROBOFLOW_API_KEY.")
+    try:
+        return load_roboflow_client(api_key, threshold).infer(image, model_id=model)
+    except Exception as exc:
+        details = {
+            400: "Kiểm tra mã mô hình, ảnh và tham số.",
+            401: "Khóa API thiếu hoặc không hợp lệ.",
+            402: "Kiểm tra số dư hoặc hạn mức Roboflow.",
+            403: "Khóa API không có quyền truy cập.",
+            404: "Không tìm thấy mô hình hoặc điểm cuối API.",
+            422: "Kiểm tra định dạng ảnh và tham số.",
+            423: "Kiểm tra trạng thái API của workspace.",
+            429: "Đã chạm giới hạn lượt gọi.",
+        }
+        # SDK parsing errors can wrap the original HTTP error.
+        error = exc
+        while error is not None:
+            status = getattr(error, "status_code", None)
+            if status is None:
+                status = getattr(getattr(error, "response", None), "status_code", None)
+            if type(status) is int and 400 <= status <= 599:
+                detail = details.get(status, "Roboflow trả lỗi cho yêu cầu.")
+                raise RoboflowAPIError(f"Lỗi gọi API Roboflow (HTTP {status}). {detail}") from None
+            error = error.__cause__ or error.__context__
+        if isinstance(exc, JSONDecodeError):
+            raise DetectionError("C · Phản hồi Roboflow không phải JSON hợp lệ (JSONDecodeError).") from None
+        raise RoboflowAPIError(
+            f"Lỗi gọi API Roboflow ({type(exc).__name__}). Kiểm tra kết nối và phiên bản inference-sdk."
+        ) from None
+
+
+def render_roboflow_probe(models, model_error):
+    model = st.selectbox("Mô hình gọi thử", models, key="roboflow_probe_model")
+    api_key = get_roboflow_api_key()
+    fingerprint = key_for(model, api_key)
+    previous = st.session_state.get("roboflow_probe_result")
+    if st.button("Gọi thử Roboflow", key="roboflow_probe"):
+        success = False
+        if model_error:
+            message = model_error
+        else:
+            try:
+                with st.spinner("Đang gửi ảnh tổng hợp tới Roboflow..."):
+                    result = trial_infer(Image.new("RGB", (256, 256), "#acc88e"), model, 0.25)
+            except ValueError as exc:
+                message = str(exc)
+            else:
+                success = isinstance(result, dict) and isinstance(result.get("predictions"), list)
+                if success:
+                    message = f"Đã kiểm tra Roboflow thành công. Số dự đoán trên ảnh thử: {len(result['predictions'])}."
+                else:
+                    message = "Phản hồi Roboflow thiếu danh sách predictions hợp lệ."
+        previous = (fingerprint, success, message)
+        st.session_state["roboflow_probe_result"] = previous
+    if previous and previous[0] == fingerprint:
+        (_, success, message) = previous
+        (st.success if success else st.error)(message)
+    else:
+        st.caption("Chưa kiểm tra kết nối với mô hình đã chọn.")
 
 
 check_trial_access()
@@ -1089,14 +1082,14 @@ try:
     trial_store = create_store(trial_setting, APP_DIR)
 except (StorageError, ValueError, OSError, sqlite3.Error) as exc:
     trial_error = str(exc)
-if trial_store:
-    try:
-        ROBOFLOW_MODEL_ID, trial_models = model_candidates(trial_store, trial_setting)
-    except (StorageError, ValueError, OSError, sqlite3.Error) as exc:
-        model_error = str(exc)
+configured_roboflow_model = trial_setting("ROBOFLOW_MODEL_ID") or BASE_MODEL
+try:
+    ROBOFLOW_MODEL_ID, trial_models = model_candidates(trial_store, trial_setting)
+except ValueError:
+    model_error = "Lỗi chọn mô hình Roboflow. Kiểm tra mã mô hình trong cấu hình."
+except (StorageError, OSError, sqlite3.Error):
+    model_error = "Lỗi chọn mô hình Roboflow. Chưa kiểm tra được bản ghi duyệt mô hình."
 
-
-init_db()
 
 # Điều hướng do nút trong Thư viện ảnh yêu cầu được áp dụng trước khi tạo widget radio.
 _pending_page = st.session_state.pop("_pending_page", None)
@@ -1135,8 +1128,22 @@ with st.sidebar:
     )
     st.divider()
     st.markdown("**Trạng thái mô hình**")
-    aphid_model_ready = bool(get_roboflow_api_key())
-    st.caption(f"{'🟢' if bool(get_roboflow_api_key()) else '⚪'} AI thử nghiệm Roboflow: {'Đã cấu hình API' if get_roboflow_api_key() else 'Chưa có API key'}")
+    has_roboflow_key = bool(get_roboflow_api_key())
+    st.caption("Roboflow đã có khóa API." if has_roboflow_key else "Roboflow chưa có khóa API.")
+    st.text(f"Mô hình cấu hình\n{configured_roboflow_model}")
+    st.text(f"Mô hình đang dùng\n{ROBOFLOW_MODEL_ID}")
+    render_roboflow_probe(trial_models, model_error)
+    if (trial_setting("AGRIAI_BACKEND") or "local").lower() == "supabase":
+        if st.button("Kiểm tra kết nối Supabase", key="supabase_probe"):
+            if isinstance(trial_store, SupabaseStore):
+                try:
+                    trial_store.check_connection()
+                except StorageError as exc:
+                    st.error(str(exc))
+                else:
+                    st.success("Đọc được bảng dữ liệu và thông tin kho ảnh Supabase.")
+            else:
+                st.error(trial_error or "Chưa khởi tạo được kết nối Supabase.")
     st.caption("AgriAI Engine: thuật toán nội bộ · không cần API phân tích")
     st.caption(f"OpenAI tùy chọn: {'Bật (có phí)' if paid_analysis_enabled(trial_setting) else 'Tắt'}")
     st.divider()
@@ -1152,8 +1159,44 @@ shared_pages = {"Thư viện ảnh", "Phân tích ảnh rệp", "Đánh giá m�
 source_garden = False
 if page in shared_pages:
     source_garden = st.radio("Nguồn dữ liệu", ["Khảo sát vườn", "Hồ sơ thí nghiệm"], horizontal=True, key="shared_source_"+page) == "Khảo sát vườn"
+research_head = None
+research_error = None
+research_chunks = set()
+if (trial_setting("AGRIAI_BACKEND") or "local").lower() == "supabase":
+    try:
+        if trial_store is None:
+            raise StorageError("Chưa kết nối được kho Supabase.")
+        research_head = read_head(trial_store)
+        research_workspace = tempfile.TemporaryDirectory(prefix="agriai-research-")
+        DATA_DIR = Path(research_workspace.name)
+        DB_PATH = DATA_DIR / "agriai_demo.sqlite3"
+        UPLOAD_DIR, WEIGHTS_DIR = DATA_DIR / "uploads", DATA_DIR / "weights"
+        open_research(trial_store, DATA_DIR, research_head, verified_chunks=research_chunks)
+        previous_revision = st.session_state.get("research_revision")
+        st.session_state["research_revision"] = research_head["revision"]
+        if previous_revision and previous_revision != research_head["revision"]:
+            st.session_state["research_refresh_notice"] = True
+            st.rerun()
+        if st.session_state.pop("research_refresh_notice", False):
+            st.warning("Hồ sơ nghiên cứu đã đổi ở phiên khác. Kiểm tra dữ liệu mới rồi thực hiện lại thao tác.")
+        init_db()
+    except (StorageError, OSError, ValueError, sqlite3.Error, zipfile.BadZipFile) as exc:
+        research_error = str(exc) if isinstance(exc, StorageError) else "Chưa mở được bản nghiên cứu từ Supabase."
+else:
+    init_db()
+
 # Read after the sidebar actions so the screen refreshes from the database.
-if page not in {"Theo dõi vườn", "Rà soát ảnh AI"} and not source_garden:
+garden_available = page in {"Theo dõi vườn", "Rà soát ảnh AI"} or source_garden
+if research_error:
+    st.warning(f"Hồ sơ nghiên cứu tạm khóa. {research_error}")
+if research_error and not garden_available:
+    if page == "Tổng quan" and trial_store is not None:
+        try:
+            render_shared_page(trial_store, page, ROBOFLOW_MODEL_ID, trial_infer if has_roboflow_key else None, trial_setting)
+        except (StorageError, ValueError, OSError):
+            st.error("Chưa đọc được dữ liệu vườn.")
+    st.stop()
+if not garden_available:
     experiments_df = read_experiments()
     experiment_photos_df = read_experiment_photos()
 
@@ -1166,7 +1209,7 @@ if page in {"Theo dõi vườn", "Rà soát ảnh AI"}:
     else:
         if model_error and page == "Rà soát ảnh AI":
             st.warning(model_error)
-        infer = trial_infer if aphid_model_ready else None
+        infer = trial_infer if has_roboflow_key else None
         try:
             if page == "Theo dõi vườn":
                 render_garden(trial_store, ROBOFLOW_MODEL_ID, infer, trial_setting)
@@ -1182,7 +1225,7 @@ elif source_garden:
         st.error(trial_error)
     else:
         try:
-            render_shared_page(trial_store,page,ROBOFLOW_MODEL_ID,trial_infer if aphid_model_ready else None,trial_setting)
+            render_shared_page(trial_store,page,ROBOFLOW_MODEL_ID,trial_infer if has_roboflow_key else None,trial_setting)
         except (StorageError,ValueError):
             st.error("Không đọc được kho dữ liệu chung. Kiểm tra kết nối và cấu hình, không dùng số 0 thay cho dữ liệu lỗi.")
 
@@ -1193,7 +1236,7 @@ elif page == "Tổng quan":
         st.error(trial_error)
     else:
         try:
-            render_shared_page(trial_store,page,ROBOFLOW_MODEL_ID,trial_infer if aphid_model_ready else None,trial_setting)
+            render_shared_page(trial_store,page,ROBOFLOW_MODEL_ID,trial_infer if has_roboflow_key else None,trial_setting)
         except (StorageError,ValueError):
             st.error("Không đọc được kho vườn. Kiểm tra kết nối.")
     st.divider()
@@ -1207,8 +1250,8 @@ elif page == "Tổng quan":
         st.caption("Dữ liệu thí nghiệm mới được quản lý riêng theo mã thí nghiệm, nhóm, mốc thời gian, cây/lá và lần lặp. Bảng dữ liệu cũ vẫn được giữ nguyên.")
 
     st.markdown("#### Trạng thái nhận diện rệp")
-    if get_roboflow_api_key():
-        st.success("Đã cấu hình Roboflow. Lưu ý mô hình hiện tại nhận diện rệp trắng tốt hơn rệp đen; số đếm AI được dùng khi ô thủ công để trống.")
+    if has_roboflow_key:
+        st.caption("Đã cấu hình khóa Roboflow. Số đếm AI được dùng khi ô thủ công để trống.")
     else:
         st.warning("Chưa cấu hình ROBOFLOW_API_KEY. Bạn vẫn có thể lưu ảnh và nhập số đếm thủ công.")
 
@@ -1550,7 +1593,11 @@ elif page == "Tải ảnh theo thời điểm":
                                 except Exception as ai_exc:
                                     analysis_status = "Đã lưu - AI chưa phân tích được"
                                     ai_note = "Chưa nhận được kết quả. Kiểm tra nhãn mô hình, API và kết nối."
-                                    ai_failed.append(f"{image_file.name}: {type(ai_exc).__name__}")
+                                    if isinstance(ai_exc, (DetectionError, RoboflowBatchError)):
+                                        detail = str(ai_exc)
+                                    else:
+                                        detail = f"C · Chưa lưu được kết quả ({type(ai_exc).__name__})."
+                                    ai_failed.append(f"{image_file.name}: {detail}")
 
                             try:
                                 add_experiment_photo({
@@ -1853,14 +1900,29 @@ elif page == "Phân tích ảnh rệp":
                 st.write(f"**Nhóm:** {selected_row['group_code']} – {selected_row['group_name']}")
                 st.write(f"**Mốc:** {selected_row['timepoint_code']} – {selected_row['timepoint_label']}")
                 st.write(f"**Trạng thái:** {selected_row['analysis_status']}")
-                if pd.notna(selected_row.get("manual_aphid_count")):
-                    st.metric("Số đếm thủ công đang lưu", int(selected_row["manual_aphid_count"]))
+                counted = add_count_source_columns(pd.DataFrame([selected_row])).iloc[0]
+                accepted = counted["count_used"]
+                manual = selected_row.get("manual_aphid_count")
+                ai = selected_row.get("ai_aphid_count")
+                st.write(f"AI **{int(ai) if pd.notna(ai) else '—'}** · "
+                         f"Đếm tay **{int(manual) if pd.notna(manual) else '—'}** · "
+                         f"Dùng **{int(accepted) if pd.notna(accepted) else '—'}**")
+                experiment = experiments_df[experiments_df["experiment_id"] == selected_row["experiment_id"]]
+                if not experiment.empty:
+                    thresholds = experiment.iloc[0]
+                    level = classify_pressure(accepted, thresholds.get("yellow_threshold_per_leaf"),
+                                              thresholds.get("red_threshold_per_leaf"))
+                    st.markdown(assessment_badge(level), unsafe_allow_html=True)
+                    st.caption("Ngưỡng riêng của thí nghiệm. Ngưỡng chưa kiểm định chỉ dùng minh họa.")
             confidence = st.slider("Ngưỡng tin cậy", 0.05, 0.90, 0.10, 0.05, key="saved_photo_ai_confidence")
             if st.button("Chạy / phân tích lại ảnh này", type="primary", disabled=not bool(get_roboflow_api_key()), use_container_width=True):
                 try:
                     with st.spinner("Đang gửi ảnh đến Roboflow..."):
-                        original = Image.open(image_path).convert("RGB")
-                        ai_count, ai_conf, annotated, ai_note = run_shared_research_model(image_path.read_bytes(), confidence)
+                        try:
+                            payload = image_path.read_bytes()
+                        except OSError as exc:
+                            raise DetectionError(f"A · Chưa đọc được ảnh ({type(exc).__name__}).") from None
+                        ai_count, ai_conf, annotated, ai_note = run_shared_research_model(payload, confidence)
                         new_annotated_path = save_pil_image(annotated, f"exp_ai_{str(selected_id)[:10]}")
                         old_path = selected_row.get("annotated_image_path")
                         update_experiment_photo(str(selected_id), {
@@ -1874,15 +1936,19 @@ elif page == "Phân tích ảnh rệp":
                             _delete_file_if_unreferenced(str(old_path))
                     st.success(f"Đã cập nhật {ai_count} dự đoán AI vào hồ sơ ảnh. Nếu để trống số thủ công, kết quả AI được dùng trong thống kê.")
                     st.rerun()
+                except (DetectionError, RoboflowBatchError) as exc:
+                    st.error(str(exc))
                 except Exception as exc:
-                    st.error("Không phân tích được ảnh. Kiểm tra kết nối, model, nhãn và ngưỡng AI.")
+                    st.error(f"C · Chưa hoàn tất kết quả nghiên cứu ({type(exc).__name__}).")
             if not get_roboflow_api_key():
                 st.error("Chưa cấu hình ROBOFLOW_API_KEY trong Streamlit Secrets.")
             if pd.notna(selected_row.get("ai_aphid_count")):
-                st.metric("Số đối tượng AI đã phát hiện", int(selected_row["ai_aphid_count"]))
-                st.caption(f"Độ tin cậy trung bình: {float(selected_row['ai_confidence']):.1%}" if pd.notna(selected_row.get("ai_confidence")) else "Không có độ tin cậy trung bình.")
-                if selected_row.get("ai_note") and pd.notna(selected_row.get("ai_note")):
-                    st.info(str(selected_row["ai_note"]))
+                with st.expander("Chi tiết nhận diện ảnh"):
+                    st.text(display_text(selected_row.get("ai_model")))
+                    if pd.notna(selected_row.get("ai_confidence")):
+                        st.caption(f"Độ tin cậy trung bình: {float(selected_row['ai_confidence']):.1%}")
+                    if pd.notna(selected_row.get("ai_note")):
+                        st.text(str(selected_row["ai_note"]))
                 marked = resolve_saved_path(selected_row.get("annotated_image_path"))
                 if marked:
                     st.image(str(marked), caption="Ảnh đã được AI đánh dấu", use_container_width=True)
@@ -1954,7 +2020,8 @@ elif page == "Đánh giá mức độ rệp":
             for group in risk_groups.to_dict("records"):
                 current_summary = group_timepoint_summary(risk_photos, str(group["group_id"]), str(risk_time_id))
                 planned_reps = int(pd.to_numeric(pd.Series([group.get("planned_replicates")]), errors="coerce").fillna(0).iloc[0])
-                status = classify_aphid_pressure(current_summary["mean"], yellow, red)
+                level = classify_pressure(current_summary["mean"], yellow, red)
+                status = level or "Chưa phân loại"
                 if current_summary["mean"] is not None and planned_reps > 0 and current_summary["replicates"] < planned_reps:
                     status = f"Chưa đủ mẫu ({current_summary['replicates']}/{planned_reps} lần lặp)"
                 trend = "Chưa có mốc trước"
@@ -1985,14 +2052,7 @@ elif page == "Đánh giá mức độ rệp":
             st.markdown("### Kết quả theo nhóm")
             for result_row in risk_table:
                 level_text = str(result_row["Mức đánh giá"])
-                if level_text.startswith("Xanh"):
-                    level_color, level_icon = "#15803D", "🟢"
-                elif level_text.startswith("Vàng"):
-                    level_color, level_icon = "#856900", "🟡"
-                elif level_text.startswith("Đỏ"):
-                    level_color, level_icon = "#B91C1C", "🔴"
-                else:
-                    level_color, level_icon = "#64748B", "⚪"
+                level_color, level_background = ASSESSMENT_COLORS.get(level_text, ("#4b5563", "#f3f4f6"))
                 safe_group = html.escape(str(result_row["Mã nhóm"]))
                 safe_name = html.escape(str(result_row["Tên nhóm"]))
                 safe_status = html.escape(level_text)
@@ -2000,16 +2060,16 @@ elif page == "Đánh giá mức độ rệp":
                 density_value = result_row["Rệp TB/lá mẫu"]
                 density_text = f"{density_value:.2f}" if density_value is not None else "—"
                 st.markdown(
-                    f"<div style='padding:10px 14px;margin:6px 0;border:1px solid {level_color}55;border-radius:10px;'>"
+                    f"<div style='padding:10px 14px;margin:6px 0;background:{level_background};border:1px solid {level_color}55;border-radius:10px;'>"
                     f"<b>{safe_group} · {safe_name}</b> — "
-                    f"<span style='color:{level_color};font-weight:800'>{level_icon} {safe_status}</span>"
+                    f"<span style='color:{level_color};font-weight:800'>{safe_status}</span>"
                     f"<br><span style='color:#64748b'>Mật độ: {density_text} rệp/lá mẫu · Xu hướng: {safe_trend}</span>"
                     f"</div>",
                     unsafe_allow_html=True,
                 )
             st.dataframe(risk_df, use_container_width=True, hide_index=True)
             st.info("Số thủ công được ưu tiên; nếu để trống thì dùng kết quả AI khi có. Mô hình có thể bỏ sót rệp đen nên cần kiểm tra và nhập số thủ công khi AI nhận diện sai.")
-            st.caption("Ngưỡng xanh/vàng/đỏ chỉ có giá trị trong điều kiện lấy mẫu thống nhất (cùng loại lá, góc chụp, đơn vị mẫu và cách đếm). Nếu chưa có hướng dẫn đáng tin cậy, hãy để ngưỡng trống thay vì dùng số tùy ý.")
+            st.caption("Ngưỡng riêng của thí nghiệm áp dụng cho cùng đơn vị lá mẫu. Ngưỡng chưa kiểm định chỉ dùng minh họa, chưa đủ căn cứ quyết định xử lý.")
 
 elif page == "So sánh công thức":
     st.subheader("So sánh công thức theo mức giảm mật độ rệp")
@@ -2027,6 +2087,11 @@ elif page == "So sánh công thức":
         compare_groups = read_experiment_groups(compare_exp_id)
         compare_times = read_experiment_timepoints(compare_exp_id)
         compare_photos = read_experiment_photos(compare_exp_id)
+        treatments = compare_groups[compare_groups["group_type"].apply(normalize_group_type) == "Xử lý"]
+        cost_records = read_formulation_costs(compare_exp_id)
+        if not treatments.empty:
+            formulation_editor(treatments.to_dict("records"), compare_times.to_dict("records"),
+                               cost_records, save_formulation_cost)
         if compare_times.empty or compare_groups.empty or compare_photos.empty:
             st.info("Cần có nhóm, mốc thời gian và ảnh đã nhập số đếm thủ công hoặc đã có kết quả AI.")
         else:
@@ -2095,70 +2160,64 @@ elif page == "So sánh công thức":
                     else:
                         control = controls.iloc[0]
                         st.caption(f"Nhóm đối chứng dùng để hiệu chỉnh: {control['group_code']} – {control['group_name']}")
-                    control_samples_t0 = sample_count_table(compare_photos, str(control["group_id"]), baseline_id)
-                    control_samples_now = sample_count_table(compare_photos, str(control["group_id"]), str(compare_time_id))
-                    c0 = float(control_samples_t0["count_used"].mean()) if not control_samples_t0.empty else None
-                    cn = float(control_samples_now["count_used"].mean()) if not control_samples_now.empty else None
-                    control_planned = int(pd.to_numeric(pd.Series([control.get("planned_replicates")]), errors="coerce").fillna(0).iloc[0])
-                    control_reps_t0 = int(control_samples_t0["replicate_no"].nunique()) if not control_samples_t0.empty else 0
-                    control_reps_now = int(control_samples_now["replicate_no"].nunique()) if not control_samples_now.empty else 0
-                    control_coverage_ok = control_reps_t0 >= control_planned and control_reps_now >= control_planned and control_planned > 0
-
-                    rows = []
-                    rank_eligible = []
-                    for group in treatments.to_dict("records"):
-                        t0s = group_timepoint_summary(compare_photos, str(group["group_id"]), baseline_id)
-                        tns = group_timepoint_summary(compare_photos, str(group["group_id"]), str(compare_time_id))
-                        reduction = henderson_tilton_reduction(t0s["mean"], tns["mean"], c0, cn)
-                        raw_reduction = None
-                        if t0s["mean"] is not None and t0s["mean"] > 0 and tns["mean"] is not None:
-                            raw_reduction = (1 - tns["mean"] / t0s["mean"]) * 100.0
-                        planned = int(pd.to_numeric(pd.Series([group.get("planned_replicates")]), errors="coerce").fillna(0).iloc[0])
-                        reps_ok = t0s["replicates"] >= planned and tns["replicates"] >= planned and planned > 0
-                        row = {
-                            "Mã nhóm": group["group_code"],
-                            "Công thức": display_text(group.get("formula"), display_text(group.get("group_name"))),
-                            "Tỷ lệ/phiên bản": display_text(group.get("ratio"), ""),
-                            "Liều/nồng độ đã thử": display_text(group.get("application_rate")),
-                            "Cách áp dụng đã thử": display_text(group.get("application_method")),
-                            "Lịch áp dụng đã thử": display_text(group.get("application_interval")),
-                            "Rệp TB T0/lá mẫu": round(t0s["mean"], 2) if t0s["mean"] is not None else None,
-                            "Rệp TB hiện tại/lá mẫu": round(tns["mean"], 2) if tns["mean"] is not None else None,
-                            "SD T0 / hiện tại": f"{t0s['sd']:.2f} / {tns['sd']:.2f}" if t0s["sd"] is not None and tns["sd"] is not None else "Chưa đủ mẫu tính SD",
-                            "Chênh lệch TB (T0 - hiện tại)": round(t0s["mean"] - tns["mean"], 2) if t0s["mean"] is not None and tns["mean"] is not None else None,
-                            "Mẫu lá T0 / hiện tại": f"{t0s['n']} / {tns['n']}",
-                            "Lần lặp T0 / hiện tại": f"{t0s['replicates']} / {tns['replicates']}",
-                            "Số lần lặp dự kiến": planned,
-                            "Đủ lần lặp": "Có" if reps_ok else "Chưa",
-                            "Giảm trong nhóm (%)": round(raw_reduction, 2) if raw_reduction is not None else None,
-                            "Giảm hiệu chỉnh theo đối chứng (%)": round(reduction, 2) if reduction is not None else None,
-                        }
-                        rows.append(row)
-                        if reps_ok and control_coverage_ok and reduction is not None:
-                            rank_eligible.append(row)
-                    compare_result = pd.DataFrame(rows)
-                    st.markdown("#### Kết quả so sánh")
-                    if not compare_result.empty:
-                        effect_col = "Giảm hiệu chỉnh theo đối chứng (%)"
-                        effects = compare_result.dropna(subset=[effect_col])
-                        if not effects.empty:
-                            st.markdown("#### Mức giảm mật độ hiệu chỉnh ở mốc đã chọn")
-                            st.bar_chart(effects.set_index("Mã nhóm")[[effect_col]])
-                            st.caption("Mỗi cột là một nhóm xử lý. Giá trị âm thể hiện diễn biến kém hơn đối chứng. Xem số lần lặp ở bảng bên dưới.")
-                        st.dataframe(compare_result, use_container_width=True, hide_index=True)
-                    if c0 is not None and cn is not None:
-                        st.caption(f"Đối chứng gộp: T0 = {c0:.2f}; mốc đang chọn = {cn:.2f} rệp/lá mẫu. Số lần lặp đối chứng: {control_reps_t0} / {control_reps_now} (dự kiến ít nhất {control_planned}).")
-                    else:
-                        st.warning("Thiếu số đếm đối chứng ở T0 hoặc mốc hiện tại; chưa thể hiệu chỉnh mức giảm.")
-                    if not control_coverage_ok:
-                        st.warning("Đối chứng chưa đủ số lần lặp dự kiến ở cả hai mốc. Chưa xếp hạng công thức.")
-                    if rank_eligible:
-                        best = sorted(rank_eligible, key=lambda r: r["Giảm hiệu chỉnh theo đối chứng (%)"], reverse=True)[0]
-                        st.success(f"Ứng viên có mức giảm hiệu chỉnh cao nhất trong dữ liệu hiện có: {best['Mã nhóm']} – {best['Công thức']} ({best['Giảm hiệu chỉnh theo đối chứng (%)']:.1f}%). Đây chưa phải kết luận tối ưu cuối cùng; cần xem độ biến động và kiểm định thống kê.")
-                        st.info("Thông tin liều, cách áp dụng và lịch áp dụng trong bảng là quy trình đã được nhập cho nhóm thí nghiệm; AgriAI không tự suy ra hoặc khuyến nghị liều mới.")
-                    else:
-                        st.info("Chưa đủ dữ liệu để xếp hạng có điều kiện. Cần đủ số lần lặp ở T0, mốc sau xử lý và nhóm đối chứng; các giá trị trung bình mẫu phải cho phép tính công thức.")
-                    st.caption("Một mẫu được xác định bằng tổ hợp lần lặp + mã cây + mã lá trong cùng nhóm và mốc. Nhiều ảnh của cùng lá được gộp thành một mẫu; hệ thống ưu tiên số đếm thủ công nếu có. Giá trị hiệu chỉnh > 0 biểu thị giảm tương đối so với đối chứng; < 0 biểu thị diễn biến kém hơn đối chứng.")
+                    baseline = replicate_densities(compare_photos, str(control["group_id"]), baseline_id)
+                    control_planned = int(control["planned_replicates"])
+                    followups = ordered_compare_times.iloc[1:].to_dict("records")
+                    groups = treatments.to_dict("records")
+                    trend_effects, rows, replicate_rows = [], [], []
+                    group_baselines = {str(group["group_id"]): replicate_densities(
+                        compare_photos, str(group["group_id"]), baseline_id) for group in groups}
+                    for point in followups:
+                        point_id = str(point["timepoint_id"])
+                        control_now = replicate_densities(compare_photos, str(control["group_id"]), point_id)
+                        c0, cn = comparable_densities(baseline, control_now, control_planned)
+                        cohorts = [(control, baseline, control_now)]
+                        for group in groups:
+                            group_id = str(group["group_id"])
+                            pre = group_baselines[group_id]
+                            post = replicate_densities(compare_photos, group_id, point_id)
+                            cohorts.append((group, pre, post))
+                            t0, tn = comparable_densities(pre, post, int(group["planned_replicates"]))
+                            comparable_time = (point["time_unit"] == ordered_compare_times.iloc[0]["time_unit"]
+                                               and point["time_value"] > 0 and ordered_compare_times.iloc[0]["time_value"] == 0)
+                            effect = henderson_tilton_reduction(t0, tn, c0, cn) if comparable_time else None
+                            trend_effects.append({"Nhóm": group["group_code"], "Mốc": point["timepoint_code"],
+                                                  "Thời gian": point["time_value"], "Hiệu chỉnh (%)": effect})
+                            if point_id == str(compare_time_id):
+                                rows.append({
+                                    "group_id": group_id,
+                                    "group": group["group_code"],
+                                    "formula": display_text(group.get("formula"), group["group_name"]),
+                                    "before": sum(pre.values()) / len(pre) if pre else None,
+                                    "after": sum(post.values()) / len(post) if post else None,
+                                    "replicates": f"{len(pre)} / {len(post)} (dự kiến {group['planned_replicates']})",
+                                    "efficacy": effect,
+                                })
+                        if point_id == str(compare_time_id):
+                            for group, pre, post in cohorts:
+                                for replicate in sorted(pre.keys() | post.keys()):
+                                    replicate_rows.append({"Nhóm": group["group_code"], "Lần lặp": replicate,
+                                                           "T0 (rệp/lá)": pre.get(replicate),
+                                                           "Hiện tại (rệp/lá)": post.get(replicate)})
+                                replicate_rows.append({
+                                    "Nhóm": group["group_code"], "Lần lặp": "SD giữa lần lặp",
+                                    "T0 (rệp/lá)": stdev(pre.values()) if len(pre) > 1 else None,
+                                    "Hiện tại (rệp/lá)": stdev(post.values()) if len(post) > 1 else None,
+                                })
+                    if any(row["Hiệu chỉnh (%)"] is not None for row in trend_effects):
+                        st.markdown("#### Hiệu lực qua các mốc")
+                        st.vega_lite_chart(pd.DataFrame(trend_effects), {
+                            "mark": {"type": "line", "point": True, "invalid": "break-paths-show-domains"},
+                            "encoding": {"x": {"field": "Thời gian", "type": "quantitative"},
+                                         "y": {"field": "Hiệu chỉnh (%)", "type": "quantitative"},
+                                         "color": {"field": "Nhóm", "type": "nominal"},
+                                         "tooltip": [{"field": field} for field in ("Nhóm", "Mốc", "Hiệu chỉnh (%)")]},
+                        })
+                    if replicate_rows:
+                        with st.expander("Số đếm và biến động theo lần lặp"):
+                            st.dataframe(pd.DataFrame(replicate_rows), hide_index=True)
+                    selected_point = next(point for point in followups if str(point["timepoint_id"]) == str(compare_time_id))
+                    formulation_rankings(rows, cost_records, selected_point)
     cost_panel()
 # -----------------------------------------------------------------------------
 # PAGE 6 – DATA, EXPORT & BACKUP
@@ -2276,14 +2335,19 @@ elif page == "Dữ liệu & sao lưu":
         st.divider()
         st.markdown("**Tạo bản sao lưu nghiên cứu riêng**")
         st.caption("ZIP dành cho dữ liệu thí nghiệm, ảnh trong uploads và weights. Dùng gói toàn hệ thống ở trên để sao lưu cả nhật ký vườn.")
-        st.warning("Lưu trữ cục bộ trên Streamlit Community Cloud không được bảo đảm tồn tại sau khi khởi động lại hoặc triển khai lại. Hãy tải ZIP định kỳ.")
+        if research_head is None:
+            st.warning("Hãy tải ZIP định kỳ. Dữ liệu cục bộ có thể mất khi máy chủ khởi động lại.")
         if st.button("Tạo gói sao lưu ZIP", type="primary"):
-            st.session_state["backup_bytes"] = backup_zip_bytes()
+            st.session_state.pop("backup_bytes", None)
+            try:
+                st.session_state["backup_bytes"] = backup_zip_bytes()
+            except (StorageError, OSError, sqlite3.Error, ValueError):
+                st.error("Chưa tạo được ZIP nghiên cứu. Kiểm tra kho ảnh và thử lại.")
         if "backup_bytes" in st.session_state:
             st.download_button("Tải bản sao lưu AgriAI", st.session_state["backup_bytes"], f"AgriAI_backup_{datetime.now().strftime('%Y%m%d_%H%M')}.zip", "application/zip")
         st.divider()
         st.markdown("**Lưu điểm khôi phục nghiên cứu vào kho chung**")
-        st.caption("Hồ sơ nhóm/mốc thí nghiệm vẫn dùng SQLite. Bấm lưu sau mỗi buổi chỉnh sửa để có bản nghiên cứu bền trên Supabase. Không tự đồng bộ giữa nhiều phiên ghi. Tối đa 100 MiB, có sử dụng dung lượng kho. Mã khôi phục là mã băm, không phải API key.")
+        st.caption("Kho Supabase giữ phiên bản nghiên cứu hiện hành. Điểm khôi phục là bản lưu bổ sung, tối đa 100 MiB. Mã khôi phục là mã băm.")
         if trial_store and st.button("Lưu điểm khôi phục nghiên cứu",key="checkpoint09_save"):
             try:
                 with st.spinner("Đang sao lưu nghiên cứu vào kho riêng tư..."):
@@ -2314,6 +2378,8 @@ elif page == "Dữ liệu & sao lưu":
         if st.button("Khôi phục dữ liệu từ ZIP", type="primary", disabled=(restore_upload is None or not restore_confirm)):
             try:
                 result = restore_backup_zip(restore_upload.getvalue())
+                if research_head is not None:
+                    commit_research()
                 init_db()
                 st.cache_resource.clear()
                 st.session_state.pop("backup_bytes", None)

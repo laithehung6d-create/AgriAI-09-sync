@@ -1,3 +1,4 @@
+import base64
 import io
 import importlib.util
 import json
@@ -6,19 +7,21 @@ import sqlite3
 import sys
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
 from PIL import Image
+import requests
 
 from trial_commands import backup, backup_research, export_roboflow, import_v07, restore, restore_research
 from trial_features import (
-    BASE_MODEL, approve_model, approve_review, batch_photo_label, benchmark, density_facts, garden_facts, luna_order,
+    BASE_MODEL, RFDETR_CANDIDATE_MODEL, RoboflowAPIError, approve_model, approve_review, batch_photo_label, benchmark, density_facts, garden_facts, luna_order,
     model_candidates, reviewed_set, run_detection, run_detection_batch, run_key, save_observation,
 )
-from trial_store import SQLiteStore, SupabaseStore, photo_key, save_photo
+from trial_store import SQLiteStore, StorageError, SupabaseStore, photo_key, save_photo
 
 
 def picture(color="green"):
@@ -128,6 +131,60 @@ class TrialStorageTests(unittest.TestCase):
             batch_payloads=iter(payloads), batch_mode="leaf", observation_id="b" * 32,
         )
         self.assertEqual(row, same)
+
+    def test_missing_metadata_and_unreadable_photo_leave_valid_result_available(self):
+        good = save_photo(self.store, picture("green"))["id"]
+        unreadable = save_photo(self.store, picture("blue"))["id"]
+        (self.store.root / photo_key(unreadable)).write_bytes(b"not an image")
+        missing = "a" * 64
+        infer = Mock(return_value={"predictions": []})
+        with self.assertRaisesRegex(ValueError, "A ·.*thiếu hồ sơ.*Còn 1 ảnh"):
+            run_detection_batch(self.store, [missing, unreadable, good], BASE_MODEL, 25, infer)
+        self.assertIsInstance(infer.call_args.args[0], Image.Image)
+        self.assertEqual(self.store.get("run", run_key(good, BASE_MODEL, 25))["body"]["count"], 0)
+        for photo_id in (missing, unreadable):
+            self.assertIsNone(self.store.get("run", run_key(photo_id, BASE_MODEL, 25)))
+
+    def test_failures_keep_stage_and_hide_storage_exception_details(self):
+        photo_id = save_photo(self.store, picture())["id"]
+        infer = Mock(return_value={"predictions": []})
+        with patch.object(self.store, "get_many", side_effect=StorageError("private read")):
+            with self.assertRaisesRegex(ValueError, "A ·.*StorageError") as read:
+                run_detection(self.store, photo_id, BASE_MODEL, 25, infer)
+            self.assertNotIn("private read", str(read.exception))
+            infer.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "B ·.*HTTP 403"):
+            run_detection(self.store, photo_id, BASE_MODEL, 25,
+                          Mock(side_effect=RoboflowAPIError("HTTP 403")))
+        with patch.object(self.store, "write", side_effect=sqlite3.OperationalError("private path")):
+            with self.assertRaisesRegex(ValueError, "C ·.*OperationalError") as write:
+                run_detection(self.store, photo_id, BASE_MODEL, 25, infer)
+            self.assertNotIn("private path", str(write.exception))
+        self.assertIsNone(self.store.get("run", run_key(photo_id, BASE_MODEL, 25)))
+        self.assertEqual(run_detection(self.store, photo_id, BASE_MODEL, 25, infer)["body"]["count"], 0)
+
+    def test_rfdetr_candidate_is_available_without_promoting_default(self):
+        self.assertEqual(model_candidates(self.store, {}.get), (BASE_MODEL, [BASE_MODEL, RFDETR_CANDIDATE_MODEL]))
+        settings = {"ROBOFLOW_MODEL_ID": RFDETR_CANDIDATE_MODEL}
+        self.assertEqual(model_candidates(self.store, settings.get)[0], BASE_MODEL)
+
+    def test_valid_results_in_a_partial_group_are_kept_and_reused(self):
+        row = save_observation(
+            self.store, name="Lô A", level=None, note="", count=None,
+            batch_payloads=[picture("red"), picture("green"), picture("blue")],
+            batch_mode="leaf",
+        )
+        ids = row["body"]["photo_batch"]["photo_ids"]
+        empty = {"predictions": []}
+        with self.assertRaisesRegex(ValueError, "C · Ảnh"):
+            run_detection_batch(self.store, ids, BASE_MODEL, 25, Mock(return_value=[empty, {}, empty]))
+        self.assertEqual(self.store.get("run", run_key(ids[0], BASE_MODEL, 25))["body"]["count"], 0)
+        self.assertIsNone(self.store.get("run", run_key(ids[1], BASE_MODEL, 25)))
+        self.assertIsNotNone(self.store.get("run", run_key(ids[2], BASE_MODEL, 25)))
+        resume = Mock(return_value=empty)
+        self.assertEqual([run["body"]["count"] for run in run_detection_batch(self.store, ids, BASE_MODEL, 25, resume)], [0, 0, 0])
+        self.assertIsInstance(resume.call_args.args[0], Image.Image)
+        self.assertEqual(resume.call_count, 1)
 
     def test_incomplete_batch_response_never_pairs_a_result_with_an_image(self):
         ids = [save_photo(self.store, picture(color))["id"] for color in ("green", "red")]
@@ -252,11 +309,31 @@ class TrialStorageTests(unittest.TestCase):
         fresh = self.root / "research-restore"
         self.assertEqual(restore_research(dest, fresh), {"files": 1})
         self.assertEqual((fresh / "uploads" / "experiment" / "original.png").read_bytes(), picture())
-        with sqlite3.connect(fresh / "agriai_demo.sqlite3") as copied:
+        with closing(sqlite3.connect(fresh / "agriai_demo.sqlite3")) as copied:
             self.assertEqual(copied.execute("SELECT note FROM observations").fetchone()[0], "Ghi nhận nghiên cứu")
+        (dest / "uploads" / "experiment" / "original.png").write_bytes(picture("red"))
+        rejected = self.root / "rejected"
+        with self.assertRaisesRegex(ValueError, "không khớp manifest"):
+            restore_research(dest, rejected)
+        self.assertFalse(rejected.exists())
 
 
 class ProviderContractTests(unittest.TestCase):
+    def test_supabase_probe_is_read_only_and_recovers_after_timeout(self):
+        session = Mock()
+        session.request.side_effect = [
+            requests.Timeout("private request details"),
+            SimpleNamespace(status_code=200, json=lambda: []),
+            SimpleNamespace(status_code=200),
+        ]
+        store = SupabaseStore("https://trial.example.supabase.co", "sb_secret_example", "agriai07-private", session)
+        with self.assertRaisesRegex(StorageError, "Mất kết nối") as failure:
+            store.check_connection()
+        self.assertNotIn("private request details", str(failure.exception))
+        store.check_connection()
+        self.assertEqual([call.args[0] for call in session.request.call_args_list], ["GET"] * 3)
+        self.assertTrue(session.request.call_args.args[1].endswith("/storage/v1/bucket/agriai07-private"))
+
     def test_supabase_rest_contract(self):
         session = Mock()
         session.request.return_value = SimpleNamespace(
@@ -340,6 +417,130 @@ class ProviderContractTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("streamlit"), "Streamlit chưa cài trong môi trường kiểm thử")
 class StreamlitTrialTests(unittest.TestCase):
+
+    def test_formulation_cost_is_saved_and_reloaded_in_experiment_page(self):
+        from streamlit.testing.v1 import AppTest
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
+            "AGRIAI_DATA_DIR": folder, "AGRIAI_BACKEND": "local", "AGRIAI_ACCESS_CODE": "",
+            "ROBOFLOW_API_KEY": "",
+        }):
+            path = str(Path(__file__).with_name("app.py"))
+            app = AppTest.from_file(path, default_timeout=25).run()
+            db_path = Path(folder) / "agriai_demo.sqlite3"
+            with closing(sqlite3.connect(db_path)) as db, db:
+                db.execute("""INSERT INTO experiments
+                    (experiment_id, experiment_code, experiment_name, crop, start_date, created_at)
+                    VALUES ('e', 'E1', 'Kiểm thử', 'Cây mẫu', '2026-01-01', '2026-01-01')""")
+                db.execute("""INSERT INTO experiment_groups
+                    (group_id, experiment_id, group_code, group_name, group_type, formula, created_at)
+                    VALUES ('g', 'e', 'G1', 'Công thức kiểm thử', 'Xử lý', 'OT-1', '2026-01-01')""")
+            app.sidebar.radio(key="main_page").set_value("So sánh công thức").run()
+            self.assertFalse(app.exception, list(app.exception))
+            values = {"Lượng O": 500., "Lượng T": 250., "Đơn giá O (₫/mL)": 20.,
+                      "Đơn giá T (₫/mL)": 10., "Thể tích thành phẩm thực tế": 1.}
+            for field in app.number_input:
+                if field.label in values:
+                    field.set_value(values[field.label])
+            next(item for item in app.checkbox if item.label.startswith("Đã nhập đủ")).check()
+            next(item for item in app.button if item.label == "Lưu chi phí công thức").click().run()
+            self.assertFalse(app.exception, list(app.exception))
+            with closing(sqlite3.connect(db_path)) as db:
+                payload = json.loads(db.execute(
+                    "SELECT payload FROM experiment_formulation_costs WHERE group_id='g'").fetchone()[0])
+            self.assertEqual(payload["formulation_id"], "OT-1")
+            self.assertEqual(payload["O"]["quantity"], 500.)
+            payload["O"]["price"] = 20
+            with closing(sqlite3.connect(db_path)) as db, db:
+                db.execute("UPDATE experiment_formulation_costs SET payload=?", (json.dumps(payload),))
+            fresh = AppTest.from_file(path, default_timeout=25).run()
+            fresh.sidebar.radio(key="main_page").set_value("So sánh công thức").run()
+            self.assertTrue(any("12,500" in item.value for item in fresh.markdown), list(fresh.exception))
+
+    def test_main_pages_and_zero_correction_use_the_same_observation(self):
+        from streamlit.testing.v1 import AppTest
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
+            "AGRIAI_DATA_DIR": folder, "AGRIAI_BACKEND": "local", "AGRIAI_ACCESS_CODE": "",
+            "ROBOFLOW_API_KEY": "",
+        }):
+            store = SQLiteStore(Path(folder) / "agriai07_trial")
+            row = save_observation(store, name="Lô kiểm thử", level=None, note="", count=5, payload=picture())
+            app = AppTest.from_file(str(Path(__file__).with_name("app.py")), default_timeout=20).run()
+            next(widget for widget in app.selectbox if widget.label == "Chọn lô").select(row["scope"]).run()
+            next(field for field in app.text_input if field.label == "Số đếm tay của ảnh").set_value("0")
+            next(button for button in app.button if button.label == "Lưu số đếm tay").click().run()
+            self.assertEqual(store.get("observation", row["id"])["body"]["manual_count"], 0)
+            pages = app.sidebar.radio(key="main_page").options
+            for page in pages:
+                with self.subTest(page=page):
+                    app.sidebar.radio(key="main_page").set_value(page).run()
+                    self.assertFalse(app.exception)
+
+    def test_candidate_probe_uses_sdk_header_without_promotion_or_writes(self):
+        from streamlit.testing.v1 import AppTest
+
+        candidate = "lai-the-hung/agriai_aphid_detection-3-rfdetr-small-t1"
+        key = "local-test-only"
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
+            "AGRIAI_DATA_DIR": folder, "AGRIAI_BACKEND": "local", "AGRIAI_ACCESS_CODE": "",
+            "ROBOFLOW_MODEL_ID": "", "ROBOFLOW_CANDIDATE_MODEL_ID": "",
+            "ROBOFLOW_PREVIOUS_MODEL_ID": "", "ROBOFLOW_API_KEY": key,
+        }), patch("requests.adapters.HTTPAdapter.send") as send:
+            def answer(request, **kwargs):
+                self.assertEqual(request.headers["Authorization"], f"Bearer {key}")
+                self.assertNotIn(key, request.url)
+                self.assertNotIn("api_key", request.url)
+                url = urlsplit(request.url)
+                self.assertEqual(url.netloc, "serverless.roboflow.com")
+                self.assertEqual(url.path, "/" + expected_model)
+                params = parse_qs(url.query)
+                self.assertEqual(params["confidence"], ["0.25"])
+                self.assertEqual(params["format"], ["json"])
+                self.assertEqual(params["disable_active_learning"][0].lower(), "true")
+                body = request.body.encode() if isinstance(request.body, str) else request.body
+                with Image.open(io.BytesIO(base64.b64decode(body))) as image:
+                    self.assertEqual((image.format, image.mode, image.size), ("JPEG", "RGB", (256, 256)))
+                response = requests.Response()
+                response.status_code = status
+                response.headers["Content-Type"] = "application/json"
+                response._content = content
+                response.url = request.url
+                response.request = request
+                return response
+
+            send.side_effect = answer
+            status, content = 200, b'{"predictions":[]}'
+            expected_model = BASE_MODEL
+            app = AppTest.from_file(str(Path(__file__).with_name("app.py")), default_timeout=20).run()
+            self.assertFalse(app.exception)
+            self.assertTrue(any(BASE_MODEL in text.value for text in app.sidebar.text))
+            send.assert_not_called()
+            app.sidebar.button(key="roboflow_probe").click().run()
+            self.assertTrue(app.sidebar.success)
+            expected_model = candidate
+            app.sidebar.selectbox(key="roboflow_probe_model").set_value(candidate).run()
+            self.assertFalse(app.sidebar.success)
+            app.sidebar.button(key="roboflow_probe").click().run()
+            self.assertTrue(any("ảnh thử: 0" in item.value for item in app.sidebar.success))
+            app.run()
+            self.assertEqual(send.call_count, 2)
+            for status, content, expected in (
+                (401, b'{"detail":"local-test-only"}', "HTTP 401"),
+                (403, b'invalid JSON local-test-only', "HTTP 403"),
+                (404, b'{"detail":"local-test-only"}', "HTTP 404"),
+                (429, b'{}', "Đã chạm giới hạn lượt gọi"),
+                (200, b'{}', "thiếu danh sách predictions"),
+                (200, b'invalid JSON local-test-only', "C ·"),
+            ):
+                app.sidebar.button(key="roboflow_probe").click().run()
+                errors = " ".join(item.value for item in app.sidebar.error)
+                self.assertIn(expected, errors)
+                self.assertNotIn(key, errors)
+                self.assertFalse(app.sidebar.success)
+            store = SQLiteStore(Path(folder) / "agriai07_trial")
+            for kind in ("approval", "image", "run"):
+                self.assertEqual(store.list(kind), [])
+
     def test_normal_ui_upload_prediction_note_zero_and_explanation_button(self):
         from streamlit.testing.v1 import AppTest
         fake = Mock()
@@ -354,6 +555,9 @@ class StreamlitTrialTests(unittest.TestCase):
             script = str(Path(__file__).with_name("app.py").resolve())
             app = AppTest.from_file(script, default_timeout=20).run()
             self.assertFalse(app.exception)
+            mode = next(item for item in app.selectbox if item.label == "Cách đánh mã ảnh trong lượt")
+            self.assertEqual(mode.value, "leaf_plot")
+            self.assertIn("Ảnh chứa nhiều lá · nhập số lá trong từng ảnh", mode.options)
             next(item for item in app.text_input if item.label == "Tên lô").input("Lô A")
             app.text_area[0].input("Cây không có thay đổi đáng kể")
             app.file_uploader[0].set_value(("leaf.png", picture(), "image/png"))

@@ -109,7 +109,7 @@ class SharedUpload:
         return data
 
 
-def save_research_checkpoint(store, payload, *, limit=100*1024*1024):
+def save_research_checkpoint(store, payload, *, limit=100*1024*1024, verified_chunks=()):
     """Immutable, explicit research recovery checkpoint in the shared private bucket.
     No SQL changes. Chunked objects are committed by a final hash-addressed manifest.
     The returned recovery code is required to restore; does not overwrite any data.
@@ -122,7 +122,8 @@ def save_research_checkpoint(store, payload, *, limit=100*1024*1024):
     for pos in range(0,len(payload),5*1024*1024):
         part=payload[pos:pos+5*1024*1024]
         digest=hashlib.sha256(part).hexdigest()
-        store.put_object('research-backups/chunks/'+digest,part,'application/octet-stream')
+        if digest not in verified_chunks:
+            store.put_object('research-backups/chunks/'+digest,part,'application/octet-stream')
         chunks.append({'sha256':digest,'size':len(part)})
     manifest={'format':'agriai09-research-checkpoint/1','size':len(payload),'sha256':code,'chunks':chunks}
     store.put_object('research-backups/manifests/'+code+'.json',json.dumps(manifest,sort_keys=True,separators=(',',':')).encode(),'application/json')

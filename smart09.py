@@ -10,7 +10,8 @@ from statistics import mean, median
 
 import requests
 
-from trial_features import clean_name, photo_references, run_key, key_for
+from trial_store import SupabaseStore
+from trial_features import clean_name, integer_count, photo_references, run_key, key_for
 
 
 LEAF_MODES = {"leaf", "leaf_plot"}
@@ -43,6 +44,13 @@ def get_many(store, kind, ids):
     return {i: row for i in ids if (row := store.get(kind, i))}
 
 
+def update_survey_record(store, original, updated):
+    if isinstance(store, SupabaseStore):
+        return store.replace_observation_if_current(original, updated)
+    store.write(updated, replace=True)
+    return updated
+
+
 def configure_survey(store, visit_id, *, protocol="", plant="", excluded=None):
     row = store.get("observation", visit_id)
     if not row or not row["body"].get("photo_batch"):
@@ -63,8 +71,31 @@ def configure_survey(store, visit_id, *, protocol="", plant="", excluded=None):
     if config.get("analysis"):
         a = config["analysis"]
         config["summary"] = build_summary(store, {**row, "body": body}, a["model"], a["threshold"], ','.join(a["classes"]))
-    store.write({**row, "body": body}, replace=True)
-    return {**row, "body": body}
+    return update_survey_record(store, row, {**row, "body": body})
+
+
+def set_photo_leaf_count(store, visit_id, photo_id, count):
+    row = store.get("observation", visit_id)
+    batch = (row["body"].get("photo_batch") or {}) if row else {}
+    if batch.get("mode") != "multi_leaf" or photo_id not in batch["photo_ids"]:
+        raise ValueError("Chỉ nhập số lá cho ảnh thuộc lượt nhiều lá.")
+    count = integer_count(count)
+    if count == 0:
+        raise ValueError("Số lá trong ảnh phải lớn hơn 0. Để trống nếu chưa xác nhận.")
+    body = dict(row["body"])
+    cfg = dict(body.get("survey09") or {})
+    leaf_counts = dict(cfg.get("leaf_counts") or {})
+    if count is None:
+        leaf_counts.pop(photo_id, None)
+    else:
+        leaf_counts[photo_id] = count
+    cfg["leaf_counts"] = leaf_counts
+    analysis = cfg.get("analysis")
+    body["survey09"] = cfg
+    updated = {**row, "body": body}
+    if analysis:
+        cfg["summary"] = build_summary(store, updated, analysis["model"], analysis["threshold"], ",".join(analysis["classes"]))
+    update_survey_record(store, row, updated)
 
 
 def build_summary(store, row, model, threshold, classes, *, index=None):
@@ -73,6 +104,8 @@ def build_summary(store, row, model, threshold, classes, *, index=None):
     cfg = body.get("survey09") or {}
     ids = batch["photo_ids"]
     is_leaf = batch["mode"] in LEAF_MODES
+    multi_leaf = batch["mode"] == "multi_leaf"
+    leaf_counts = cfg.get("leaf_counts") or {}
     excluded = set(cfg.get("excluded", []))
     keys = {i: run_key(i, model, threshold) for i in ids}
     if index is None:
@@ -110,8 +143,13 @@ def build_summary(store, row, model, threshold, classes, *, index=None):
             label = f"Cây C{index:02d} (trong lượt)"
         else:
             label = f"Ảnh {index:02d}"
+        accepted = count if status != "excluded" else None
+        leaves = 1 if is_leaf else leaf_counts.get(i) if multi_leaf else None
+        if type(leaves) is not int or leaves <= 0:
+            leaves = None
         rows.append({"photo_id": i, "label": label, "ai": ai, "manual": manual,
-                     "count": count if status != "excluded" else None, "status": status,
+                     "count": accepted, "status": status, "leaf_count": leaves,
+                     "severity": classify_pressure(accepted, *SURVEY_THRESHOLDS) if is_leaf else None,
                      "warnings": warnings, "run_id": run["id"] if ai is not None else None})
     included = [r for r in rows if r["status"] != "excluded"]
     valid = [r for r in included if r["count"] is not None]
@@ -120,18 +158,29 @@ def build_summary(store, row, model, threshold, classes, *, index=None):
     manual_n = sum(r["status"] == "manual" for r in valid)
     source = "manual" if n and manual_n == n else "mixed" if manual_n else "ai"
     complete = bool(n) and n == len(included)
-    # Never divide counts in multi-leaf or whole-plant photos by number of files.
-    density = total / n if n and is_leaf else None
+    density_rows = [r for r in valid if r["leaf_count"] is not None]
+    assessed_leaves = sum(r["leaf_count"] for r in density_rows)
+    assessed_aphids = sum(r["count"] for r in density_rows)
+    density = assessed_aphids / assessed_leaves if assessed_leaves else None
+    distribution = ({level: sum(r["severity"] == level for r in valid) for level in ASSESSMENT_COLORS}
+                    if is_leaf else None)
+    peak = max(counts) if n else None
     result = {
         "rows": rows, "mode": batch["mode"], "model": model, "threshold": threshold,
         "classes": class_filter(classes), "protocol": cfg.get("protocol", ""), "plant": cfg.get("plant", ""),
         "photo_count": len(ids), "valid_count": n, "pending_count": len(included)-n,
         "excluded_count": len(rows)-len(included), "ai_completed": sum(r["ai"] is not None for r in included),
         "manual_count": manual_n, "source": source, "complete": complete,
-        "total": total if n else None, "density": density, "max": max(counts) if n else None,
+        "total": total if n else None, "density": density, "max": peak,
+        "assessed_leaves": assessed_leaves, "assessed_aphids": assessed_aphids if assessed_leaves else None,
+        "missing_leaf_counts": sum(r["leaf_count"] is None for r in included) if multi_leaf else 0,
+        "provisional": bool(is_leaf or multi_leaf) and (not included or len(density_rows) < len(included)),
+        "overall_severity": classify_pressure(density, *SURVEY_THRESHOLDS),
+        "max_severity": classify_pressure(peak, *SURVEY_THRESHOLDS) if is_leaf else None,
+        "severity_distribution": distribution,
         "min": min(counts) if n else None, "median": median(counts) if n else None,
         "positive_pct": (100 * sum(c > 0 for c in counts) / n) if n and is_leaf else None,
-        "high_pct": (100 * sum(c >= 30 for c in counts) / n) if n and is_leaf else None,
+        "high_pct": (100 * distribution["ĐỎ"] / n) if n and is_leaf else None,
         "max_labels": [r["label"] for r in valid if r["count"] == max(counts)] if n else [],
         "eligible": bool(is_leaf and complete and cfg.get("protocol") and (batch["mode"] != "leaf" or cfg.get("plant"))),
     }
@@ -147,7 +196,7 @@ def persist_summary(store, visit_id, model, threshold, classes):
     cfg["analysis"] = {"model": model, "threshold": threshold, "classes": class_filter(classes)}
     cfg["summary"] = build_summary(store, row, model, threshold, classes)
     body["survey09"] = cfg
-    store.write({**row, "body": body}, replace=True)
+    update_survey_record(store, row, {**row, "body": body})
     return cfg["summary"]
 
 
@@ -298,3 +347,120 @@ def cost_comparison(a, b, equivalent=False):
         return sum(vals[1:])*100/vals[0]
     first, second = normalize(a), normalize(b)
     return {"a":first,"b":second,"saving":(first-second)*100/first if equivalent and first>0 else None}
+
+
+SURVEY_THRESHOLDS = (10, 30)
+ASSESSMENT_COLORS = {
+    "XANH": ("#14623f", "#e6f5eb"),
+    "VÀNG": ("#715500", "#fff3ca"),
+    "ĐỎ": ("#9c2825", "#fbe8e6"),
+}
+
+
+def classify_pressure(count, yellow, red):
+    try:
+        value, lower, upper = map(float, (count, yellow, red))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not all(map(math.isfinite, (value, lower, upper))) or value < 0 or not 0 < lower < upper:
+        return None
+    return "ĐỎ" if value >= upper else "VÀNG" if value >= lower else "XANH"
+
+
+FORMULATION_UNITS = {
+    "mL": ("volume", .001), "L": ("volume", 1),
+    "g": ("mass", .001), "kg": ("mass", 1),
+}
+EXTRA_COSTS = {
+    "solvent": "Dung môi", "additive": "Phụ gia", "energy": "Năng lượng",
+    "production": "Công sản xuất chưa tính ở mục khác", "other": "Chi phí khác",
+}
+
+
+def formulation_number(value, label, *, positive=False):
+    if value is None or value == "":
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{label} phải là số hữu hạn.") from None
+    if not math.isfinite(number) or number < 0 or (positive and number == 0):
+        raise ValueError(f"{label} phải là số {'dương' if positive else 'không âm'} hữu hạn.")
+    return number
+
+
+def formulation_cost(data):
+    costs, quantities = {}, {}
+    for name in ("O", "T"):
+        ingredient = data[name]
+        amount = formulation_number(ingredient.get("quantity"), f"Lượng {name}")
+        price = formulation_number(ingredient.get("price"), f"Đơn giá {name}")
+        dimension, factor = FORMULATION_UNITS[ingredient["unit"]]
+        price_dimension, price_factor = FORMULATION_UNITS[ingredient["price_unit"]]
+        if dimension != price_dimension:
+            raise ValueError(f"Lượng và đơn giá {name} phải cùng loại đơn vị.")
+        quantities[name] = (dimension, None if amount is None else amount * factor)
+        costs[name] = None if amount is None or price is None else amount * factor / price_factor * price
+    extras = [formulation_number(data.get(key), label) for key, label in EXTRA_COSTS.items()]
+    volume = formulation_number(data.get("final_volume"), "Thể tích thành phẩm", positive=True)
+    if volume is not None:
+        unit = data.get("volume_unit", "L")
+        if unit not in ("L", "mL"):
+            raise ValueError("Thể tích thành phẩm phải dùng L hoặc mL.")
+        volume *= FORMULATION_UNITS[unit][1]
+    used = formulation_number(data.get("used_liters"), "Tổng lượng thành phẩm đã dùng")
+    area = formulation_number(data.get("area"), "Diện tích xử lý", positive=True)
+    application = formulation_number(data.get("application_cost"), "Chi phí áp dụng thêm")
+    total = None
+    if data.get("cost_scope_confirmed") and all(value is not None for value in costs.values()):
+        total = sum(costs.values()) + sum(value for value in extras if value is not None)
+    per_liter = total / volume if total is not None and volume else None
+    per_area = None
+    if all(value is not None for value in (per_liter, used, area, application)):
+        per_area = (per_liter * used + application) * 100 / area
+    o, t = quantities.values()
+    ratio = (o[1], t[1]) if o[0] == t[0] and o[1] is not None and t[1] is not None and (o[1] or t[1]) else None
+    if any(value is not None and not math.isfinite(value) for value in (*costs.values(), total, per_liter, per_area)):
+        raise ValueError("Giá trị tính được vượt phạm vi số.")
+    return {"ingredients": costs, "ratio": ratio, "total": total, "per_liter": per_liter, "per_area": per_area}
+
+
+def optimization(rows, target):
+    efficacy_rows = [row for row in rows if row["efficacy"] is not None]
+    comparable = [row for row in efficacy_rows if row["cost"] is not None]
+    meeting = [row for row in comparable if row["efficacy"] >= target]
+
+    def best(items, field, choose):
+        if not items:
+            return []
+        value = choose(row[field] for row in items)
+        return [row for row in items if row[field] == value]
+
+    pareto = [row for row in comparable if not any(
+        other["cost"] <= row["cost"] and other["efficacy"] >= row["efficacy"]
+        and (other["cost"] < row["cost"] or other["efficacy"] > row["efficacy"])
+        for other in comparable
+    )]
+    return {"efficacy": best(efficacy_rows, "efficacy", max),
+            "cost": best(comparable, "cost", min), "target": best(meeting, "cost", min),
+            "pareto": pareto, "comparable": comparable}
+
+
+def comparable_densities(before, after, planned):
+    if planned <= 0 or len(before) < planned or before.keys() != after.keys():
+        return None, None
+    values = (*before.values(), *after.values())
+    if any(value is None or not math.isfinite(value) or value < 0 for value in values):
+        return None, None
+    return mean(before.values()), mean(after.values())
+
+
+def henderson_tilton_reduction(t0, current, c0, control_current):
+    """Relative reduction in aphid presence against an untreated control."""
+    values = (t0, current, c0, control_current)
+    if any(value is None or not math.isfinite(value) or value < 0 for value in values):
+        return None
+    if t0 <= 0 or c0 <= 0 or control_current <= 0:
+        return None
+    corrected = (1 - (current / t0) * (c0 / control_current)) * 100
+    return corrected if math.isfinite(corrected) else None

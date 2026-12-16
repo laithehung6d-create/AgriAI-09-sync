@@ -1,11 +1,12 @@
 """Phone-friendly journal and a separate review workspace."""
 
 import io
+import hashlib
 import json
 import uuid
 
-from smart09 import configure_survey, persist_summary, build_summary, class_filter
-from smart_ui09 import survey_dashboard, trend_panel
+from smart09 import configure_survey, persist_summary, build_summary, class_filter, set_photo_leaf_count, update_survey_record
+from smart_ui09 import assessment_badge, survey_dashboard, trend_panel
 from sync09 import current_summary, paid_analysis_enabled, single_run, accept_single
 
 import pandas as pd
@@ -14,8 +15,8 @@ import streamlit as st
 from PIL import Image
 
 from trial_features import (
-    BATCH_MODES, BOX_FIELDS, apply_visit_threshold, approve_model, approve_review, batch_photo_label, benchmark,
-    checked_boxes, clear_photo_reference, date_label, garden_facts, luna_order, paint_boxes, reviewed_set,
+    BATCH_MODES, BOX_FIELDS, RoboflowBatchError, apply_visit_threshold, approve_model, approve_review, batch_photo_label, benchmark,
+    checked_boxes, clear_photo_reference, date_label, garden_facts, integer_count, luna_order, paint_boxes, reviewed_set,
     photo_references, run_detection, run_detection_batch, run_key, save_observation,
     save_photo_reference, suggest_visit_threshold,
 )
@@ -45,7 +46,12 @@ def photo_preview(store, photo_id, *, boxes=None, key, show_full=False):
         return
     thumb = Image.open(io.BytesIO(store.get_object(photo_key(photo_id, True))))
     dimensions = meta["body"]["width"], meta["body"]["height"]
-    st.image(paint_boxes(thumb, dimensions, boxes) if boxes else thumb, width=400)
+    if boxes is not None:
+        original_col, annotated_col = st.columns(2)
+        original_col.image(thumb, caption="Ảnh gốc")
+        annotated_col.image(paint_boxes(thumb, dimensions, boxes), caption="Ảnh có khung AI")
+    else:
+        st.image(thumb, width=400, caption="Ảnh gốc")
     label = "Mở ảnh đầy đủ để kiểm tra" if show_full else "Chuẩn bị tải ảnh gốc"
     if st.button(label, key=f"{key}_prepare"):
         st.session_state[f"{key}_download_ready"] = True
@@ -55,7 +61,12 @@ def photo_preview(store, photo_id, *, boxes=None, key, show_full=False):
         original = store.get_object(photo_key(photo_id))
         if show_full:
             image, _ = image_bytes(original)
-            st.image(paint_boxes(image, dimensions, boxes) if boxes else image)
+            if boxes is not None:
+                original_col, annotated_col = st.columns(2)
+                original_col.image(image, caption="Ảnh gốc đầy đủ")
+                annotated_col.image(paint_boxes(image, dimensions, boxes), caption="Ảnh có khung AI đầy đủ")
+            else:
+                st.image(image, caption="Ảnh gốc đầy đủ")
         st.download_button(
             "Tải ảnh gốc", original, f"{photo_id[:12]}.{ext}",
             mime=mime, key=f"{key}_download", on_click="ignore",
@@ -65,7 +76,7 @@ def photo_preview(store, photo_id, *, boxes=None, key, show_full=False):
 def safe_run(store, photo_id, model, threshold, infer, classes):
     try:
         return run_detection(store, photo_id, model, threshold, infer, classes)
-    except (ValueError, StorageError) as exc:
+    except (ValueError, StorageError, RoboflowBatchError) as exc:
         st.error(str(exc))
     except Exception:
         st.error("Chưa nhận được kết quả Roboflow. Kiểm tra khóa, mã mô hình và kết nối rồi thử lại.")
@@ -121,31 +132,34 @@ def explanation_panel(store, plot_id, settings):
 def visit_threshold_panel(store, row, selected, selected_label, model, threshold, infer, classes):
     visit_id = row["id"]
     key = f"batch_{visit_id}"
-    with st.expander("Gợi ý ngưỡng từ ảnh đếm tay"):
-        references = photo_references(store, row)
-        excluded = set((row["body"].get("survey09") or {}).get("excluded", []))
-        calibration_refs = [item for item in references if item["photo_id"] not in excluded]
-        selected_reference = next((item for item in references if item["photo_id"] == selected), None)
-        st.caption("Chọn vài ảnh mẫu có cả ảnh rõ và ảnh khó. Đếm số rệp trong chính từng ảnh đó.")
-        with st.form(f"{key}_reference_{selected}"):
-            value = str(selected_reference["body"]["manual_count"]) if selected_reference else ""
-            count = st.text_input(f"Số rệp đếm tay · {selected_label}", value=value, placeholder="Có thể nhập 0")
-            add = st.form_submit_button("Lưu số đếm của ảnh mẫu")
-        if add:
+    references = photo_references(store, row)
+    excluded = set((row["body"].get("survey09") or {}).get("excluded", []))
+    calibration_refs = [item for item in references if item["photo_id"] not in excluded]
+    selected_reference = next((item for item in references if item["photo_id"] == selected), None)
+    with st.form(f"{key}_reference_{selected}"):
+        value = str(selected_reference["body"]["manual_count"]) if selected_reference else ""
+        count = st.text_input(f"Số rệp đếm tay · {selected_label}", value=value, placeholder="Có thể nhập 0")
+        add = st.form_submit_button("Lưu số đếm của ảnh mẫu")
+    if add:
+        try:
             save_photo_reference(store, row, selected, count)
             cfg = row["body"].get("survey09") or {}
             analysis = cfg.get("analysis") or {"model": model, "threshold": threshold, "classes": class_filter(classes)}
             persist_summary(store, visit_id, analysis["model"], analysis["threshold"], ",".join(analysis["classes"]))
+        except (StorageError, ValueError) as exc:
+            st.error(str(exc))
+        else:
             st.session_state.pop(f"{key}_calibration", None)
             st.rerun()
 
-        if selected_reference and st.button("Bỏ số đếm tay của ảnh này", key=f"{key}_clear_{selected}"):
-            clear_photo_reference(store, row, selected)
-            cfg = row["body"].get("survey09") or {}
-            analysis = cfg.get("analysis") or {"model": model, "threshold": threshold, "classes": class_filter(classes)}
-            persist_summary(store, visit_id, analysis["model"], analysis["threshold"], ",".join(analysis["classes"]))
-            st.session_state.pop(f"{key}_calibration", None)
-            st.rerun()
+    if selected_reference and st.button("Bỏ số đếm tay của ảnh này", key=f"{key}_clear_{selected}"):
+        clear_photo_reference(store, row, selected)
+        cfg = row["body"].get("survey09") or {}
+        analysis = cfg.get("analysis") or {"model": model, "threshold": threshold, "classes": class_filter(classes)}
+        persist_summary(store, visit_id, analysis["model"], analysis["threshold"], ",".join(analysis["classes"]))
+        st.session_state.pop(f"{key}_calibration", None)
+        st.rerun()
+    with st.expander("Gợi ý ngưỡng từ ảnh đếm tay"):
         st.caption(f"Đã có {len(references)} ảnh mẫu đếm tay trong lượt. Số đếm tay được ưu tiên trong thống kê; số AI vẫn giữ nguyên.")
         fingerprint = (model, classes, threshold, tuple((item["photo_id"], item["body"]["manual_count"]) for item in calibration_refs))
         if st.button("Gợi ý ngưỡng cho lượt", disabled=not calibration_refs, key=f"{key}_suggest"):
@@ -179,6 +193,24 @@ def visit_threshold_panel(store, row, selected, selected_label, model, threshold
             st.rerun()
 
 
+def single_photo_manual_count(store, row, key):
+    value = row["body"].get("manual_count")
+    with st.form(f"single_manual_{key}_{row['id']}"):
+        entered = st.text_input("Số đếm tay của ảnh", value="" if value is None else str(value))
+        submitted = st.form_submit_button("Lưu số đếm tay")
+    if submitted:
+        try:
+            count = integer_count(entered)
+            latest = store.get("observation", row["id"])
+            if not latest or latest["photo_id"] != row["photo_id"]:
+                raise ValueError("Ghi nhận ảnh đã thay đổi. Mở lại ghi nhận trước khi lưu.")
+            update_survey_record(store, latest, {**latest, "body": {**latest["body"], "manual_count": count}})
+        except (StorageError, ValueError) as exc:
+            st.error(str(exc))
+        else:
+            st.rerun()
+
+
 def execute_batch(store, row, active_model, threshold, infer, classes):
     cfg = row["body"].get("survey09") or {}
     excluded = set(cfg.get("excluded", []))
@@ -189,7 +221,7 @@ def execute_batch(store, row, active_model, threshold, infer, classes):
         try:
             run_detection_batch(store, ids, active_model, threshold, infer, classes,
                 on_progress=lambda count,total:progress.progress(count/total,text=f"{count}/{total} ảnh ở ngưỡng {threshold}%"))
-        except (StorageError, ValueError) as exc:
+        except (StorageError, ValueError, RoboflowBatchError) as exc:
             error = str(exc)
         except Exception:
             error = "Chưa nhận đủ kết quả Roboflow. Bấm phân tích lại để tiếp tục những ảnh còn thiếu."
@@ -217,8 +249,12 @@ def garden_photo_batch(store, row, active_model, infer, settings):
                 help="Nhập mã nhãn thật ngoài vườn. Không tự nhận dạng cùng cây từ ảnh.")
             excluded=st.multiselect("Ảnh không dùng để thống kê (trùng lá, che khuất, ảnh lỗi)",photo_ids,default=cfg.get("excluded",[]),format_func=all_labels.__getitem__)
             if st.form_submit_button("Lưu cấu hình lượt"):
-                configure_survey(store,batch_id,protocol=protocol,plant=plant,excluded=excluded)
-                st.rerun()
+                try:
+                    configure_survey(store,batch_id,protocol=protocol,plant=plant,excluded=excluded)
+                except (StorageError, ValueError) as exc:
+                    st.error(str(exc))
+                else:
+                    st.rerun()
         st.caption("Cảnh báo mờ, sáng/tối và giống ảnh chỉ là gợi ý. Hãy tự xác nhận ảnh cần loại; ảnh gốc vẫn lưu.")
     offset = PAGE * st.session_state.get(page_key, 0)
     visible = navigate(page_key, photo_ids[offset:offset+PAGE+1])
@@ -253,6 +289,7 @@ def garden_photo_batch(store, row, active_model, infer, settings):
         st.info("Bảng dưới đang hiển thị lần phân tích đã lưu. Bấm Phân tích cả lượt ảnh để dùng cấu hình mới.")
     survey_dashboard(store,summary,batch_id,visible_ids=set(visible))
     st.markdown("##### Kiểm tra ảnh và sửa số đếm")
+    st.caption("Nếu nhiều ảnh chụp cùng một lá, giữ một ảnh và loại các ảnh còn lại khỏi thống kê.")
     selected=st.selectbox("Xem ảnh trong lượt",visible,format_func=all_labels.__getitem__,key=f"{page_key}_selected_{offset}")
     display_model = summary["model"] if summary else active_model
     display_threshold = summary["threshold"] if summary else threshold
@@ -260,12 +297,52 @@ def garden_photo_batch(store, row, active_model, infer, settings):
     run=store.get("run",run_key(selected,display_model,display_threshold))
     if run and run["body"].get("class_filter") != class_filter(display_classes):
         run = None
+    result = next(item for item in summary["rows"] if item["photo_id"] == selected)
+    ai, manual, accepted = [result[field] if result[field] is not None else "—" for field in ("ai", "manual", "count")]
+    st.write(f"AI **{ai}** · Đếm tay **{manual}** · Dùng **{accepted}**")
+    if batch["mode"] in {"leaf", "leaf_plot"}:
+        st.markdown(assessment_badge(result["severity"]), unsafe_allow_html=True)
+    elif batch["mode"] == "multi_leaf":
+        with st.form(f"{page_key}_leaf_count_{selected}"):
+            leaves = st.text_input("Số lá khác nhau trong ảnh", value=str(result["leaf_count"] or ""),
+                                  help="Chỉ nhập khi đã xác nhận số lá và các lá này không lặp ở ảnh khác trong lượt.")
+            submitted_leaves = st.form_submit_button("Lưu số lá trong ảnh")
+        if submitted_leaves:
+            try:
+                set_photo_leaf_count(store, batch_id, selected, leaves)
+            except (StorageError, ValueError) as exc:
+                st.error(str(exc))
+            else:
+                st.rerun()
+    st.caption("Đã loại khỏi thống kê" if result["status"] == "excluded" else
+               "Đã nhận diện" if run else "Chưa có kết quả AI ở cấu hình này")
     if run:
-        st.text(f"AI {display_model} · {run['body']['count']} vị trí trong ảnh · ngưỡng {display_threshold}%")
-    else:
-        st.caption(f"Chưa có kết quả ảnh ở ngưỡng {display_threshold}%.")
+        with st.expander("Mô hình và ngưỡng của ảnh"):
+            st.text(f"AI {display_model} · {run['body']['count']} vị trí trong ảnh · ngưỡng {display_threshold}%")
     photo_preview(store,selected,boxes=run["body"]["boxes"] if run else None,key=f"{page_key}_{selected}",show_full=True)
     visit_threshold_panel(store,row,selected,all_labels[selected],active_model,threshold,infer,classes)
+
+
+def preview_uploads(uploaded, mode, key):
+    unique = {}
+    for item in uploaded:
+        unique.setdefault(hashlib.sha256(item.getbuffer()).digest(), item)
+    items = list(unique.values())
+    st.caption(f"{len(items)} ảnh khác nhau. Dùng nút × trong ô tải ảnh để bỏ tệp trước khi lưu.")
+    with st.expander("Xem ảnh thu nhỏ và mã dự kiến", expanded=True):
+        pages = (len(items) + PAGE - 1) // PAGE
+        page = st.selectbox("Trang ảnh đã chọn", range(pages), format_func=lambda i: str(i+1),
+                            key=f"{key}_preview_page") if pages > 1 else 0
+        start = page * PAGE
+        for offset in range(start, min(start+PAGE, len(items)), 3):
+            for col, index in zip(st.columns(3), range(offset, min(offset+3, start+PAGE, len(items)))):
+                item = items[index]
+                try:
+                    with Image.open(io.BytesIO(item.getvalue())) as thumb:
+                        thumb.thumbnail((240, 240))
+                        col.image(thumb.copy(), caption=batch_photo_label(mode, index+1))
+                except (OSError, Image.DecompressionBombError):
+                    col.caption(f"{batch_photo_label(mode, index+1)} · không xem trước được")
 
 
 def render_garden(store, active_model, infer, settings):
@@ -297,7 +374,7 @@ def render_garden(store, active_model, infer, settings):
     )
     recent = store.list("observation", scope=selected, limit=1) if selected else []
     prior_cfg = ((recent[0]["body"].get("survey09") or {}) if recent else {})
-    prior_mode = ((recent[0]["body"].get("photo_batch") or {}).get("mode", "plot") if recent else "plot")
+    prior_mode = (recent[0]["body"].get("photo_batch") or {}).get("mode", "plot") if recent else "leaf_plot"
     if recent:
         st.caption("Lần kiểm tra trước")
         garden_details(recent[0])
@@ -311,6 +388,18 @@ def render_garden(store, active_model, infer, settings):
 
     st.markdown("#### 📷 Khảo sát mới")
     st.caption("Chọn lô một lần, tải nhiều ảnh, lưu và phân tích. Mỗi ảnh một lá riêng nếu muốn tự tính con/lá.")
+    batch_mode = st.selectbox(
+        "Cách đánh mã ảnh trong lượt", tuple(BATCH_MODES),
+        format_func=BATCH_MODES.__getitem__, index=list(BATCH_MODES).index(prior_mode) if prior_mode in BATCH_MODES else 0,
+        key=field("batch_mode"),
+        help="Chụp mỗi lá một lần. Với ảnh nhiều lá, nhập số lá đã xác nhận cho từng ảnh sau khi lưu.",
+    )
+    uploaded = st.file_uploader(
+        "Tải ảnh lá · tối đa 100 ảnh mỗi lượt", type=["jpg", "jpeg", "png", "webp"],
+        accept_multiple_files=True, max_upload_size=15, key=field("upload"),
+    )
+    if uploaded and len(uploaded) <= 100 and sum(item.size for item in uploaded) <= 120 * 1024 * 1024:
+        preview_uploads(uploaded, batch_mode, form_id)
     with st.form(form_id):
         name = names[selected] if selected else st.text_input("Tên lô", max_chars=100, key=field("name"))
         level = st.selectbox(
@@ -321,20 +410,13 @@ def render_garden(store, active_model, infer, settings):
             "Ghi chú", max_chars=1000, placeholder="Ví dụ: Cây không có thay đổi đáng kể.",
             key=field("note"),
         )
-        with st.expander("Ảnh theo lượt và AI", expanded=True):
-            uploaded = st.file_uploader(
-                "Chọn tối đa 100 ảnh từ thư viện (tổng ≤ 120 MiB)", type=["jpg", "jpeg", "png", "webp"],
-                accept_multiple_files=True, max_upload_size=15, key=field("upload"),
-            )
+        with st.expander("Thiết lập khảo sát và chụp ảnh"):
             captured = st.camera_input("Chụp một ảnh", key=field("camera"))
-            batch_mode = st.selectbox(
-                "Cách đánh mã ảnh trong lượt", tuple(BATCH_MODES),
-                format_func=BATCH_MODES.__getitem__, index=list(BATCH_MODES).index(prior_mode) if prior_mode in BATCH_MODES else 0, key=field("batch_mode"),
-                help="Chọn một trong hai chế độ mỗi ảnh một lá nếu ảnh bao quát vùng lá đã thống nhất và các lá khác nhau. Với cụm lá, chọn ảnh theo lô.",
-            )
-            survey_method=st.text_input("Mã quy trình khảo sát ảnh (để theo dõi lịch sử)",value=prior_cfg.get("protocol", ""),placeholder="Ví dụ: Tuyen-A-mat-duoi",max_chars=100,key=field("protocol"),help="Mã lần trước được gợi ý lại; đổi mã nếu thay cách lấy mẫu.")
-            survey_plant=st.text_input("Mã cây cố định (nếu chụp một cây)",placeholder="Ví dụ: C023",max_chars=100,key=field("plant"))
-            st.caption("Không cần nhập tổng rệp hoặc số lá khi chụp mỗi ảnh một lá riêng. Mã cây cố định lấy từ nhãn thật; mã tự sinh chỉ có hiệu lực trong lượt.")
+            survey_method = st.text_input("Mã quy trình khảo sát ảnh (để theo dõi lịch sử)",
+                value=prior_cfg.get("protocol", ""), max_chars=100, key=field("protocol"))
+            survey_plant = st.text_input("Mã cây cố định (nếu chụp một cây)",
+                value=prior_cfg.get("plant", "") if batch_mode == "leaf" else "",
+                max_chars=100, key=field("plant"))
         with st.expander("Số đếm tay (tùy chọn)"):
             count = st.text_input("Số đếm tay",placeholder="Có thể nhập 0",key=field("count"),help="Số đếm của một ảnh hoặc cả lượt, không tự chia thành số từng lá.")
             use_ai = st.checkbox("Chạy AI sau khi lưu",disabled=not infer,key=field("ai"))
@@ -418,6 +500,7 @@ def render_garden(store, active_model, infer, settings):
         if row["body"].get("photo_batch"):
             garden_photo_batch(store,row,active_model,infer,settings)
         elif photo_id:=row["photo_id"]:
+            single_photo_manual_count(store, row, "garden")
             run=single_run(store,row,active_model,settings("ROBOFLOW_APHID_CLASSES") or "aphid,rệp,rep")
             if run:
                 body=run["body"]

@@ -5,7 +5,7 @@ from smart_ui09 import survey_dashboard, trend_panel, thumbnail
 from sync09 import current_summary, visits, DEFAULT_CLASSES, SharedUpload, single_run, accept_single
 from trial_features import date_label, key_for, clean_name, run_key
 from trial_store import StorageError
-from trial_ui import garden_photo_batch, garden_details, photo_preview, safe_run, navigate, PAGE
+from trial_ui import garden_photo_batch, garden_details, photo_preview, safe_run, single_photo_manual_count, navigate, PAGE
 
 
 def choose_plot(store, key):
@@ -63,17 +63,22 @@ def single_photo(store,row,model,infer,settings,key,editable=False):
     i=row['photo_id']; classes=settings('ROBOFLOW_APHID_CLASSES') or DEFAULT_CLASSES
     run=single_run(store,row,model,classes)
     if editable:
+        single_photo_manual_count(store, row, key)
         threshold=st.slider('Ngưỡng tin cậy AI (%)',1,99,run['body']['threshold'] if run else 25,key=key+'_th_'+row['id'])
         if st.button('Nhận diện ảnh đã lưu',key=key+'_run_'+row['id']):
             result=safe_run(store,i,model,threshold,infer,classes)
             if result:
                 accept_single(store,row,result)
                 st.rerun()
-    if run: st.caption(f"Kết quả đang dùng · {run['body']['model']} · {run['body']['threshold']}%")
-    manual=row['body'].get('manual_count')
-    if manual is not None: st.metric('Số đếm tay',manual)
-    if run: st.metric('AI (kết quả đang dùng)' ,run['body']['count'])
-    if manual is None and not run: st.caption('Chưa có số đếm ở cấu hình này.')
+    manual = row['body'].get('manual_count')
+    ai = run['body']['count'] if run else None
+    accepted = manual if manual is not None else ai
+    for column, (label, value) in zip(st.columns(3), (("Đếm tay", manual), ("AI", ai), ("Dùng", accepted))):
+        column.metric(label, value if value is not None else "—")
+    if run:
+        with st.expander("Mô hình và ngưỡng của ảnh"):
+            st.text(f"{run['body']['model']} · {run['body']['threshold']}%")
+    st.caption("Đã nhận diện" if run else "Chưa có kết quả AI ở cấu hình này.")
     photo_preview(store,i,boxes=run['body']['boxes'] if run else None,key=key+'_'+row['id'],show_full=True)
     st.caption('Ghi nhận đơn ảnh không tự quy thành mật độ con/lá.')
 

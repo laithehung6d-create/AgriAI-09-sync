@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import re
+import sqlite3
 import unicodedata
 import uuid
 from datetime import datetime
@@ -14,11 +15,12 @@ from zoneinfo import ZoneInfo
 import requests
 from PIL import ImageDraw
 
-from trial_store import LEVELS, image_bytes, photo_key, record, save_photo
+from trial_store import LEVELS, StorageError, image_bytes, photo_key, record, save_photo
 
 
 VIETNAM = ZoneInfo("Asia/Ho_Chi_Minh")
 BASE_MODEL = "aphids-svqjl/1"
+RFDETR_CANDIDATE_MODEL = "lai-the-hung/agriai_aphid_detection-3-rfdetr-small-t1"
 BOX_FIELDS = ("x1", "y1", "x2", "y2")
 MODEL_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*)?"
 BATCH_MODES = {
@@ -26,6 +28,7 @@ BATCH_MODES = {
     "plant": "Mỗi ảnh là một cây khác nhau",
     "leaf": "Mỗi ảnh là một lá khác nhau trên cùng một cây",
     "leaf_plot": "Mỗi ảnh là một lá khác nhau trong lô (nhiều cây)",
+    "multi_leaf": "Ảnh chứa nhiều lá · nhập số lá trong từng ảnh",
 }
 
 
@@ -62,10 +65,14 @@ def parse_model(model):
 def model_candidates(store, get_setting):
     desired = parse_model(get_setting("ROBOFLOW_MODEL_ID") or BASE_MODEL)
     previous = parse_model(get_setting("ROBOFLOW_PREVIOUS_MODEL_ID") or BASE_MODEL)
-    candidate = parse_model(get_setting("ROBOFLOW_CANDIDATE_MODEL_ID") or desired)
+    candidate = parse_model(get_setting("ROBOFLOW_CANDIDATE_MODEL_ID") or RFDETR_CANDIDATE_MODEL)
     active = BASE_MODEL
     for model in (desired, previous):
-        if model == BASE_MODEL or store.get("approval", key_for(model)):
+        if model == BASE_MODEL:
+            break
+        if store is None:
+            raise StorageError("Chưa kết nối kho duyệt mô hình.")
+        if store.get("approval", key_for(model)):
             active = model
             break
     return active, list(dict.fromkeys((active, candidate, desired, previous, BASE_MODEL)))
@@ -155,6 +162,10 @@ def save_observation(
             body["survey09"] = {"protocol": protocol, "plant": plant, "excluded": []}
     observation = record("observation", observation_id, body, scope=plot_id, photo_id=photo_id)
     store.write(record("plot", plot_id, {"name": name}, stamp=observation["stamp"]), replace=True)
+    # A count entered at upload is a leaf count only when one distinct leaf was saved.
+    batch = body.get("photo_batch")
+    if batch and batch["mode"] in {"leaf", "leaf_plot"} and len(batch["photo_ids"]) == 1 and count is not None:
+        save_photo_reference(store, observation, batch["photo_ids"][0], count)
     store.write(observation)
     if photo_id and count is not None:
         refresh_queue(store, photo_id)
@@ -194,19 +205,38 @@ def prediction_boxes(result, size, threshold, class_names):
     return boxes
 
 
+class DetectionError(ValueError):
+    """Chẩn đoán an toàn để hiển thị trong giao diện."""
+
+
+class RoboflowAPIError(DetectionError):
+    """Lỗi đã lọc thông tin nhạy cảm tại nơi gọi SDK."""
+
+
+class RoboflowBatchError(RuntimeError):
+    """Lỗi gọi SDK hoặc hàm suy luận không có nội dung an toàn để hiển thị."""
+
+
 def run_detection(store, photo_id, model, threshold, infer, classes="aphid,rệp,rep"):
     return run_detection_batch(store, [photo_id], model, threshold, infer, classes)[0]
 
 
-def inference_groups(store, photo_ids):
+def inference_groups(store, photo_ids, errors):
     """Bound the number and decoded size of photos passed to the inference SDK."""
     group, pixels = [], 0
     metadata_by_id = store.get_many("image", photo_ids) if hasattr(store, "get_many") else {i:store.get("image", i) for i in photo_ids}
     for photo_id in photo_ids:
         metadata = metadata_by_id.get(photo_id)
         if not metadata:
-            raise ValueError("Không tìm thấy hồ sơ ảnh để phân tích.")
-        size = metadata["body"]["width"] * metadata["body"]["height"]
+            errors.append(f"A · Ảnh {photo_id[:8]} thiếu hồ sơ trong kho.")
+            continue
+        try:
+            size = metadata["body"]["width"] * metadata["body"]["height"]
+            if type(size) is not int or size <= 0:
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            errors.append(f"A · Ảnh {photo_id[:8]} có kích thước lưu không hợp lệ.")
+            continue
         if group and (len(group) >= 3 or pixels + size > 32_000_000):
             yield group
             group, pixels = [], 0
@@ -245,7 +275,11 @@ def run_detection_batch(store, photo_ids, model, threshold, infer, classes="aphi
         track(photo_id, store.get("run", run_id) or result)
 
     exact_ids = [run_key(photo_id, model, threshold) for photo_id in photo_ids]
-    exact_runs = store.get_many("run", exact_ids) if hasattr(store, "get_many") else {i:store.get("run", i) for i in exact_ids}
+    try:
+        exact_runs = store.get_many("run", exact_ids) if hasattr(store, "get_many") else {i:store.get("run", i) for i in exact_ids}
+    except (StorageError, OSError, sqlite3.Error) as exc:
+        raise DetectionError(f"A · Chưa đọc được kết quả đã lưu ({type(exc).__name__}).") from None
+    errors = []
     for photo_id in photo_ids:
         exact = exact_runs.get(run_key(photo_id, model, threshold))
         if exact:
@@ -253,33 +287,66 @@ def run_detection_batch(store, photo_ids, model, threshold, infer, classes="aphi
                 raise ValueError("Bộ lọc nhãn của lần phân tích đã lưu khác với cấu hình hiện tại.")
             track(photo_id, exact)
             continue
-        lower = min(
-            (old for old in for_photo(store, "run", photo_id)
-             if old["body"]["model"] == model and old["body"].get("class_filter") == class_filter
-             and old["body"]["threshold"] < threshold),
-            default=None, key=lambda old: old["body"]["threshold"],
-        )
+        try:
+            lower = min(
+                (old for old in for_photo(store, "run", photo_id)
+                 if old["body"]["model"] == model and old["body"].get("class_filter") == class_filter
+                 and old["body"]["threshold"] < threshold),
+                default=None, key=lambda old: old["body"]["threshold"],
+            )
+        except (StorageError, OSError, sqlite3.Error) as exc:
+            errors.append(f"A · Ảnh {photo_id[:8]} chưa đọc được lịch sử ({type(exc).__name__}).")
+            continue
         if lower:
             boxes = [box for box in lower["body"]["boxes"] if box["confidence"] >= threshold / 100]
-            save_run(photo_id, boxes, source_id=lower["id"])
+            try:
+                save_run(photo_id, boxes, source_id=lower["id"])
+            except (ValueError, StorageError, OSError, sqlite3.Error) as exc:
+                errors.append(f"C · Ảnh {photo_id[:8]} chưa lưu được ({type(exc).__name__}).")
         else:
             pending.append(photo_id)
 
     if pending and infer is None:
-        raise ValueError(f"Còn {len(pending)} ảnh cần gửi lại. Hãy cấu hình khóa Roboflow để phân tích.")
-    for group in inference_groups(store, pending):
-        images = [image_bytes(store.get_object(photo_key(photo_id)))[0] for photo_id in group]
+        raise DetectionError(f"B · Còn {len(pending)} ảnh cần gửi lại. Hãy cấu hình khóa Roboflow để phân tích.")
+    try:
+        groups = list(inference_groups(store, pending, errors)) if pending else []
+    except (StorageError, ValueError, OSError, KeyError, sqlite3.Error) as exc:
+        raise DetectionError(f"A · Chưa đọc được hồ sơ ảnh ({type(exc).__name__}).") from None
+    for group in groups:
+        readable = {}
+        for photo_id in group:
+            try:
+                readable[photo_id] = image_bytes(store.get_object(photo_key(photo_id)))[0]
+            except (StorageError, ValueError, OSError) as exc:
+                errors.append(f"A · Ảnh {photo_id[:8]} chưa đọc được ({type(exc).__name__}).")
+        if not readable:
+            continue
+        images = list(readable.values())
         submitted = images[0] if len(images) == 1 else images
-        output = infer(submitted, model, threshold / 100)
-        results = [output] if isinstance(output, dict) and len(group) == 1 else output
-        if not isinstance(results, list) or len(results) != len(group):
-            raise ValueError("Roboflow trả số kết quả khác số ảnh gửi. Chưa lưu kết quả của nhóm ảnh này.")
-        parsed = [
-            prediction_boxes(result, image.size, threshold, classes)
-            for image, result in zip(images, results, strict=True)
-        ]
-        for photo_id, boxes in zip(group, parsed, strict=True):
-            save_run(photo_id, boxes)
+        try:
+            output = infer(submitted, model, threshold / 100)
+        except RoboflowAPIError as exc:
+            raise DetectionError(f"B · {exc}") from None
+        except DetectionError:
+            raise
+        except Exception as exc:
+            raise RoboflowBatchError(f"B · Gọi Roboflow thất bại ({type(exc).__name__}).") from None
+        results = [output] if isinstance(output, dict) and len(images) == 1 else output
+        if not isinstance(results, list) or len(results) != len(images):
+            raise DetectionError("C · Roboflow trả số kết quả khác số ảnh gửi. Chưa lưu kết quả của nhóm ảnh này.")
+        for (photo_id, image), result in zip(readable.items(), results, strict=True):
+            try:
+                boxes = prediction_boxes(result, image.size, threshold, classes)
+            except ValueError as exc:
+                errors.append(f"C · Ảnh {photo_id[:8]}: {exc}")
+                continue
+            try:
+                save_run(photo_id, boxes)
+            except (ValueError, StorageError, OSError, sqlite3.Error) as exc:
+                errors.append(f"C · Ảnh {photo_id[:8]} chưa lưu được ({type(exc).__name__}).")
+    if errors:
+        more = f" Còn {len(errors)-1} ảnh gặp lỗi." if len(errors) > 1 else ""
+        raise DetectionError(errors[0] + more)
     return [runs[photo_id] for photo_id in photo_ids]
 
 

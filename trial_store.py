@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import uuid
 import os
 import re
 import sqlite3
@@ -197,17 +198,19 @@ class SQLiteStore:
         target.parent.mkdir(parents=True, exist_ok=True)
         if target.exists():
             return
-        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as temp:
-            temporary = Path(temp.name)
-            try:
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as temp:
+                temporary = Path(temp.name)
                 temp.write(payload)
                 temp.flush()
                 os.fsync(temp.fileno())
-                try:
-                    os.link(temporary, target)
-                except FileExistsError:
-                    pass
-            finally:
+            try:
+                os.link(temporary, target)
+            except FileExistsError:
+                pass
+        finally:
+            if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
     def get_object(self, key):
@@ -248,6 +251,10 @@ class SupabaseStore:
         if not 200 <= response.status_code < 300 and response.status_code not in allowed:
             raise StorageError(f"Supabase trả mã {response.status_code}. Kiểm tra cấu hình máy chủ.")
         return response
+
+    def check_connection(self):
+        self.list("image", limit=1)
+        self.request("GET", f"storage/v1/bucket/{quote(self.bucket, safe='')}")
 
     @staticmethod
     def rows(response):
@@ -295,6 +302,21 @@ class SupabaseStore:
             "POST", f"rest/v1/{RECORD_TABLE}", params={"on_conflict": "kind,id"},
             headers={"Prefer": f"resolution={resolution},return=minimal"}, json=row,
         )
+
+    def replace_observation_if_current(self, original, updated):
+        old_revision = original["body"].get("_write_revision")
+        revision = uuid.uuid4().hex
+        selector = f"eq.{old_revision}" if old_revision else "is.null"
+        body = {**updated["body"], "_write_revision": revision}
+        response = self.request(
+            "PATCH", f"rest/v1/{RECORD_TABLE}",
+            params={"kind": "eq.observation", "id": f"eq.{original['id']}",
+                    "body->>_write_revision": selector, "select": "id"},
+            headers={"Prefer": "return=representation"}, json={"body": body},
+        )
+        if len(self.rows(response)) != 1:
+            raise StorageError("Lượt khảo sát đã đổi ở phiên khác. Tải lại trước khi lưu.")
+        return {**updated, "body": body}
 
     def put_object(self, key, payload, mime):
         path = f"storage/v1/object/{self.bucket}/{quote(key, safe='/')}"

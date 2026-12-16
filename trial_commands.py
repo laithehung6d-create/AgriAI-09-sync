@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import sqlite3
+import tempfile
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -175,7 +176,7 @@ def import_v07(store, source):
 
 
 def copy_research_files(source, destination):
-    copied = 0
+    hashes = {}
     for folder_name in ("uploads", "weights"):
         folder = source / folder_name
         if folder.is_symlink():
@@ -188,8 +189,8 @@ def copy_research_files(source, destination):
                 target = destination / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(file, target)
-                copied += 1
-    return copied
+                hashes[relative.as_posix()] = hash_file(target)
+    return hashes
 
 
 def backup_research(source, destination):
@@ -203,11 +204,12 @@ def backup_research(source, destination):
     snapshot = destination / database.name
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db, closing(sqlite3.connect(snapshot)) as out:
         db.backup(out)
-    copied = copy_research_files(source, destination)
+    hashes = copy_research_files(source, destination)
     dump(destination / "research-manifest.json", {
-        "format": "agriai07-research-backup/1", "database_sha256": hash_file(snapshot), "files": copied,
+        "format": "agriai07-research-backup/1", "database_sha256": hash_file(snapshot),
+        "files": len(hashes), "sha256_by_path": hashes,
     })
-    return {"files": copied}
+    return {"files": len(hashes)}
 
 
 def restore_research(source, target):
@@ -223,12 +225,22 @@ def restore_research(source, target):
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
         if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
             raise ValueError("Bản sao cơ sở dữ liệu nghiên cứu không đọc được.")
-    target.mkdir(parents=True, exist_ok=True)
-    copied = copy_research_files(source, target)
-    if copied != manifest["files"]:
-        raise ValueError("Số tệp trong bản sao không khớp manifest. Kiểm tra nguồn rồi thử với thư mục trống khác.")
-    shutil.copy2(database, target / database.name)
-    return {"files": copied}
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as folder:
+        staged = Path(folder) / "research"
+        staged.mkdir()
+        hashes = copy_research_files(source, staged)
+        if len(hashes) != manifest["files"] or (
+            "sha256_by_path" in manifest and hashes != manifest["sha256_by_path"]
+        ):
+            raise ValueError("Tệp trong bản sao không khớp manifest. Kiểm tra lại nguồn sao lưu.")
+        snapshot = Path(shutil.copy2(database, staged / database.name))
+        if hash_file(snapshot) != manifest["database_sha256"]:
+            raise ValueError("Cơ sở dữ liệu đã thay đổi trong lúc khôi phục.")
+        if target.exists():
+            target.rmdir()  # Only remove an empty destination, including on a concurrent restore.
+        staged.rename(target)
+    return {"files": len(hashes)}
 
 
 def main():
