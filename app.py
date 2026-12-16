@@ -5,6 +5,9 @@ import hmac
 import html
 import io
 import json
+import logging
+import platform
+from importlib.metadata import PackageNotFoundError, version
 import os
 import re
 import shutil
@@ -22,7 +25,7 @@ from typing import Optional
 import pandas as pd
 import streamlit as st
 from PIL import Image
-from requests.exceptions import JSONDecodeError
+from requests.exceptions import ConnectionError as RequestConnectionError, JSONDecodeError, Timeout
 
 from trial_features import BASE_MODEL, DetectionError, RoboflowAPIError, RoboflowBatchError, key_for, model_candidates, run_detection, paint_boxes
 from trial_store import StorageError, SupabaseStore, create_store, save_photo, photo_key, image_bytes
@@ -1009,12 +1012,40 @@ def check_trial_access():
     st.stop()
 
 
+def roboflow_import_message(error):
+    # Only identifiers from this fixed list may appear in the UI or log.
+    libraries = ("libGL.so.1", "libgthread-2.0.so.0", "libglib-2.0.so.0")
+    dependency = next((name for name in libraries if name in str(error)), None)
+    if dependency:
+        hint = f"Thiếu thư viện hệ thống {dependency}. Kiểm tra cài đặt packages.txt trên Linux."
+    else:
+        module = (error.name or "").split(".", 1)[0] if isinstance(error, ImportError) else ""
+        dependency = module if module in {"inference_sdk", "cv2", "numpy", "supervision", "av"} else "unknown"
+        hint = "Kiểm tra cài đặt inference-sdk và các phiên bản đã khóa trong requirements.txt."
+    try:
+        sdk_version = version("inference-sdk")
+    except PackageNotFoundError:
+        sdk_version = "missing"
+    logging.getLogger(__name__).warning(
+        "Roboflow SDK import failed (%s, dependency=%s, Python=%s, inference-sdk=%s)",
+        "ModuleNotFoundError" if isinstance(error, ModuleNotFoundError) else "ImportError",
+        dependency, platform.python_version(), sdk_version,
+    )
+    return f"Lỗi nạp SDK Roboflow. {hint}"
+
+
 def trial_infer(image, model, threshold):
     api_key = get_roboflow_api_key()
     if not api_key:
-        raise RoboflowAPIError("Lỗi gọi API Roboflow. Chưa cấu hình ROBOFLOW_API_KEY.")
+        raise RoboflowAPIError("Lỗi xác thực Roboflow. Chưa cấu hình ROBOFLOW_API_KEY.")
     try:
-        return load_roboflow_client(api_key, threshold).infer(image, model_id=model)
+        client = load_roboflow_client(api_key, threshold)
+    except (ImportError, OSError) as exc:
+        raise RoboflowAPIError(roboflow_import_message(exc)) from None
+    try:
+        return client.infer(image, model_id=model)
+    except ImportError as exc:
+        raise RoboflowAPIError(roboflow_import_message(exc)) from None
     except Exception as exc:
         details = {
             400: "Kiểm tra mã mô hình, ảnh và tham số.",
@@ -1028,14 +1059,31 @@ def trial_infer(image, model, threshold):
         }
         # SDK parsing errors can wrap the original HTTP error.
         error = exc
-        while error is not None:
+        seen = set()
+        network_error = False
+        model_error = False
+        while error is not None and id(error) not in seen:
+            seen.add(id(error))
+            sdk_type = type(error)
+            sdk_error = sdk_type.__module__ == "inference_sdk.http.errors"
+            network_error |= isinstance(error, (RequestConnectionError, Timeout)) or (
+                sdk_error and sdk_type.__name__ == "HTTPServerConnectionError")
+            model_error |= sdk_error and sdk_type.__name__ in {
+                "InvalidModelIdentifier", "ModelNotSelectedError", "ModelNotInitializedError",
+                "ModelTaskTypeNotSupportedError",
+            }
             status = getattr(error, "status_code", None)
             if status is None:
                 status = getattr(getattr(error, "response", None), "status_code", None)
             if type(status) is int and 400 <= status <= 599:
                 detail = details.get(status, "Roboflow trả lỗi cho yêu cầu.")
-                raise RoboflowAPIError(f"Lỗi gọi API Roboflow (HTTP {status}). {detail}") from None
+                category = "xác thực" if status in (401, 403) else "mô hình" if status == 404 else "gọi API"
+                raise RoboflowAPIError(f"Lỗi {category} Roboflow (HTTP {status}). {detail}") from None
             error = error.__cause__ or error.__context__
+        if network_error:
+            raise RoboflowAPIError("Lỗi kết nối Roboflow. Kiểm tra mạng, DNS hoặc thời gian chờ.") from None
+        if model_error:
+            raise RoboflowAPIError("Lỗi mô hình Roboflow. Kiểm tra mã và khả năng triển khai mô hình.") from None
         if isinstance(exc, JSONDecodeError):
             raise DetectionError("C · Phản hồi Roboflow không phải JSON hợp lệ (JSONDecodeError).") from None
         raise RoboflowAPIError(

@@ -476,6 +476,32 @@ class StreamlitTrialTests(unittest.TestCase):
                     app.sidebar.radio(key="main_page").set_value(page).run()
                     self.assertFalse(app.exception)
 
+    def test_roboflow_sdk_load_failure_is_reported_without_sending_http(self):
+        import builtins
+        from streamlit.testing.v1 import AppTest
+
+        real_import = builtins.__import__
+        def failing_import(name, *args, **kwargs):
+            if name == "inference_sdk":
+                raise ImportError("libGL.so.1: private-path and local-test-only")
+            return real_import(name, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
+            "AGRIAI_DATA_DIR": folder, "AGRIAI_BACKEND": "local", "AGRIAI_ACCESS_CODE": "",
+            "ROBOFLOW_API_KEY": "local-test-only-sdk-import",
+        }), patch("requests.adapters.HTTPAdapter.send") as send:
+            app = AppTest.from_file(str(Path(__file__).with_name("app.py")), default_timeout=20).run()
+            with patch("builtins.__import__", side_effect=failing_import):
+                app.sidebar.button(key="roboflow_probe").click().run()
+            self.assertFalse(app.exception)
+            error = app.sidebar.error[0].value
+            self.assertIn("Lỗi nạp SDK Roboflow", error)
+            self.assertIn("libGL.so.1", error)
+            self.assertNotIn("private-path", error)
+            self.assertNotIn("local-test-only", error)
+            self.assertFalse(app.sidebar.success)
+            send.assert_not_called()
+
     def test_candidate_probe_uses_sdk_header_without_promotion_or_writes(self):
         from streamlit.testing.v1 import AppTest
 
@@ -536,6 +562,17 @@ class StreamlitTrialTests(unittest.TestCase):
                 errors = " ".join(item.value for item in app.sidebar.error)
                 self.assertIn(expected, errors)
                 self.assertNotIn(key, errors)
+                self.assertFalse(app.sidebar.success)
+            from inference_sdk.http.errors import InvalidModelIdentifier
+            for failure, expected in (
+                (requests.exceptions.Timeout("local-test-only"), "Lỗi kết nối"),
+                (InvalidModelIdentifier("local-test-only"), "Lỗi mô hình"),
+            ):
+                send.side_effect = failure
+                app.sidebar.button(key="roboflow_probe").click().run()
+                errors = " ".join(item.value for item in app.sidebar.error)
+                self.assertIn(expected, errors)
+                self.assertNotIn("local-test-only", errors)
                 self.assertFalse(app.sidebar.success)
             store = SQLiteStore(Path(folder) / "agriai07_trial")
             for kind in ("approval", "image", "run"):
