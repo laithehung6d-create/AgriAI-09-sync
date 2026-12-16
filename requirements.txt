@@ -1,0 +1,5 @@
+streamlit>=1.68,<2
+pandas>=2,<4
+Pillow>=10,<14
+requests>=2.32,<3
+inference-sdk>=1.10.1,<2

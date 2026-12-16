@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+.streamlit/secrets.toml
+.env
+.env.*
+agriai_demo.sqlite3*
+agriai07_trial/
+uploads/
+weights/
+sao-luu*/
