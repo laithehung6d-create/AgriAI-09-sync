@@ -953,7 +953,7 @@ def run_shared_research_model(payload, confidence_threshold):
     except (StorageError, ValueError, OSError, sqlite3.Error) as exc:
         raise DetectionError(f"A · Chưa chuẩn bị được ảnh trong kho chung ({type(exc).__name__}).") from None
     threshold=int(round(float(confidence_threshold)*100))
-    classes=trial_setting("ROBOFLOW_APHID_CLASSES") or "aphid,rệp,rep"
+    classes=trial_setting("ROBOFLOW_APHID_CLASSES") or "aphid,rệp,rep,repsap"
     run=run_detection(trial_store,meta["id"],ROBOFLOW_MODEL_ID,threshold,trial_infer if get_roboflow_api_key() else None,classes)
     boxes=run["body"]["boxes"]
     image=image_bytes(payload)[0]

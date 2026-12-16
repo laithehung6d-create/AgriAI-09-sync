@@ -217,7 +217,7 @@ class RoboflowBatchError(RuntimeError):
     """Lỗi gọi SDK hoặc hàm suy luận không có nội dung an toàn để hiển thị."""
 
 
-def run_detection(store, photo_id, model, threshold, infer, classes="aphid,rệp,rep"):
+def run_detection(store, photo_id, model, threshold, infer, classes="aphid,rệp,rep,repsap"):
     return run_detection_batch(store, [photo_id], model, threshold, infer, classes)[0]
 
 
@@ -246,7 +246,7 @@ def inference_groups(store, photo_ids, errors):
         yield group
 
 
-def run_detection_batch(store, photo_ids, model, threshold, infer, classes="aphid,rệp,rep", *, on_progress=None):
+def run_detection_batch(store, photo_ids, model, threshold, infer, classes="aphid,rệp,rep,repsap", *, on_progress=None):
     model = parse_model(model)
     if not isinstance(threshold, int) or not 1 <= threshold <= 99:
         raise ValueError("Ngưỡng tin cậy phải từ 1 đến 99%.")
@@ -388,7 +388,7 @@ def clear_photo_reference(store, visit, photo_id):
         refresh_queue(store, photo_id)
 
 
-def suggest_visit_threshold(store, references, model, current_threshold, infer, classes="aphid,rệp,rep"):
+def suggest_visit_threshold(store, references, model, current_threshold, infer, classes="aphid,rệp,rep,repsap"):
     if not references:
         raise ValueError("Hãy đếm tay ít nhất một ảnh mẫu trong lượt.")
     candidates = sorted({*range(5, 100, 5), current_threshold})

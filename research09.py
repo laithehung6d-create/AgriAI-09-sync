@@ -97,6 +97,12 @@ def backup_zip_bytes(root, *, shared_store=None) -> bytes:
         if shared_store is None:
             manifest["created_at"] = datetime.now().isoformat(timespec="seconds")
         with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            def write_deterministic(name, content):
+                info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = 0o600 << 16
+                zf.writestr(info, content)
+
             for folder in (UPLOAD_DIR, WEIGHTS_DIR):
                 for file_path in sorted(folder.rglob("*")):
                     if not file_path.is_file() or file_path.is_symlink():
@@ -104,7 +110,7 @@ def backup_zip_bytes(root, *, shared_store=None) -> bytes:
                     name = file_path.relative_to(DATA_DIR).as_posix()
                     shared = re.fullmatch(r"uploads/shared/([a-f0-9]{64})\.(jpg|png|webp)", name)
                     if shared_store is None:
-                        zf.write(file_path, name)
+                        write_deterministic(name, file_path.read_bytes())
                         continue
                     content = file_path.read_bytes()
                     if shared and hashlib.sha256(content).hexdigest() == shared[1]:
@@ -113,13 +119,10 @@ def backup_zip_bytes(root, *, shared_store=None) -> bytes:
                                 continue
                         except StorageError:
                             pass  # Keep the complete local copy when the remote copy is unverified.
-                    zf.writestr(name, content)
-            zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, sort_keys=True))
+                    write_deterministic(name, content)
+            write_deterministic("manifest.json", json.dumps(manifest, ensure_ascii=False, sort_keys=True))
             if snapshot.exists():
-                if shared_store is None:
-                    zf.write(snapshot, "agriai_demo.sqlite3")
-                else:
-                    zf.writestr("agriai_demo.sqlite3", snapshot.read_bytes())
+                write_deterministic("agriai_demo.sqlite3", snapshot.read_bytes())
     return output.getvalue()
 
 

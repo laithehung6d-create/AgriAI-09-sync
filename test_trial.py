@@ -132,6 +132,17 @@ class TrialStorageTests(unittest.TestCase):
         )
         self.assertEqual(row, same)
 
+    def test_repsap_is_counted_and_unlabeled_is_never_counted(self):
+        photo_id = save_photo(self.store, picture())["id"]
+        result = run_detection(self.store, photo_id, BASE_MODEL, 25, Mock(return_value={
+            "predictions": [
+                {"class": "repsap", "confidence": .91, "x": 20, "y": 20, "width": 10, "height": 10},
+                {"class": "unlabeled", "confidence": .99, "x": 35, "y": 20, "width": 10, "height": 10},
+            ],
+        }))
+        self.assertEqual(result["body"]["count"], 1)
+        self.assertEqual(result["body"]["class_filter"], ["aphid", "rep", "repsap", "rệp"])
+
     def test_missing_metadata_and_unreadable_photo_leave_valid_result_available(self):
         good = save_photo(self.store, picture("green"))["id"]
         unreadable = save_photo(self.store, picture("blue"))["id"]
